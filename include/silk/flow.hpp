@@ -39,6 +39,10 @@ inline clock::time_point deadline_after(clock::duration delay) noexcept {
     return now + delay;
 }
 
+inline bool deadline_elapsed(clock::time_point deadline) noexcept {
+    return deadline != clock::time_point::max() && clock::now() >= deadline;
+}
+
 struct frame_allocation {
     static void* operator new(std::size_t size) { return frame_slab::instance().allocate(size); }
     static void operator delete(void* address, std::size_t size) noexcept {
@@ -168,7 +172,12 @@ public:
 };
 
 // A submitted continuation owns its own frame until it returns.
-struct detached {
+class detached {
+    std::coroutine_handle<> handle_;
+
+    explicit detached(std::coroutine_handle<> handle) noexcept : handle_(handle) {}
+
+public:
     struct promise_type : frame_allocation {
         detached get_return_object() noexcept {
             return detached{std::coroutine_handle<promise_type>::from_promise(*this)};
@@ -178,9 +187,17 @@ struct detached {
         void return_void() const noexcept {}
         [[noreturn]] void unhandled_exception() const noexcept { std::terminate(); }
     };
-    std::coroutine_handle<> handle;
+    detached(detached&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+    detached(const detached&) = delete;
+    ~detached() { if (handle_) handle_.destroy(); }
 
-    void submit() { executor::get().post(handle); }
+    template<class Publish>
+    void submit_to(Publish&& publish) {
+        std::invoke(std::forward<Publish>(publish), handle_);
+        handle_ = {};
+    }
+
+    void submit() { submit_to([](auto handle) { executor::get().post(handle); }); }
 };
 
 } // namespace detail
@@ -233,13 +250,16 @@ public:
 };
 
 struct detail::flow_start {
-    static std::coroutine_handle<> attach(flow<>&& task, flow_terminal& terminal) noexcept {
-        auto handle = std::exchange(task.handle_, {});
+    static void submit(flow<>& task, flow_terminal& terminal, clock::time_point deadline,
+                       std::optional<unsigned> worker) {
+        auto handle = task.handle_;
         handle.promise().terminal = &terminal;
-        if (task.budget_ != clock::duration::max()) {
-            handle.promise().deadline = deadline_after(task.budget_);
-        }
-        return handle;
+        if (task.budget_ != clock::duration::max()) deadline = std::min(deadline, deadline_after(task.budget_));
+        handle.promise().deadline = deadline;
+        auto& pool = executor::get();
+        if (worker) pool.post_on(*worker, handle);
+        else pool.post(handle);
+        task.handle_ = {};
     }
 };
 
@@ -307,50 +327,105 @@ auto as_flow(Fn fn) -> flow<std::invoke_result_t<Fn&>> {
     }
 }
 
+// Hold one arrival during publication so a rejected submission can be
+// reported after the accepted tasks finish. The group owns the first error.
+class completion_group {
+    std::atomic<std::size_t> remaining_;
+    std::coroutine_handle<> parent_;
+    std::mutex failures_;
+    std::optional<error> failure_;
+
+public:
+    explicit completion_group(std::size_t count) noexcept : remaining_(count + 1) {}
+    void bind(std::coroutine_handle<> parent) noexcept { parent_ = parent; }
+
+    void record(error cause) noexcept {
+        std::lock_guard lock(failures_);
+        if (!failure_) failure_ = cause;
+    }
+
+    std::optional<error> failure() const noexcept { return failure_; }
+
+    std::coroutine_handle<> arrive(std::size_t count = 1) noexcept {
+        if (remaining_.fetch_sub(count, std::memory_order_acq_rel) == count) return parent_;
+        return std::noop_coroutine();
+    }
+};
+
+class group_admission {
+    completion_group& group_;
+    std::size_t unsent_;
+
+public:
+    group_admission(completion_group& group, std::coroutine_handle<> parent, std::size_t size) noexcept
+        : group_(group), unsent_(size) { group_.bind(parent); }
+
+    template<class Submit>
+    bool send(Submit&& submit) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+#endif
+            std::invoke(std::forward<Submit>(submit));
+            --unsent_;
+            return true;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        } catch (...) {
+            group_.record(error{fault_kind::resource_exhausted});
+            return false;
+        }
+#endif
+    }
+
+    // Call once all unsubmitted descriptors have been destroyed.
+    std::coroutine_handle<> finish() noexcept { return group_.arrive(1 + unsent_); }
+};
+
 template<class... T>
-struct join_state {
+struct join_state : completion_group {
     std::tuple<std::optional<result<T>>...> outputs;
-    std::atomic<std::size_t> remaining{sizeof...(T)};
+    join_state() noexcept : completion_group(sizeof...(T)) {}
 };
 
 template<std::size_t I, class T, class State>
-detached join_child(flow<T> task, State* state, std::coroutine_handle<> parent,
-                    clock::time_point deadline) {
+detached join_child(flow<T> task, State* state, clock::time_point deadline) {
     {
         auto observer = attempt(std::move(task));
         observer.inherit_deadline(deadline);
         std::get<I>(state->outputs).emplace(co_await observer);
     }
-    if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        executor::get().post(parent);
-    }
+    const auto parent = state->arrive();
+    if (parent != std::noop_coroutine()) parent.resume();
 }
 
 template<class... T>
 struct join_await {
     std::tuple<flow<T>...>& tasks;
-    join_state<T...>* state;
+    join_state<T...>& state;
 
     bool await_ready() const noexcept { return sizeof...(T) == 0; }
+
     template<class Parent>
-    void await_suspend(std::coroutine_handle<Parent> parent) {
-        // Parent may resume after the last submit. No frame access follows it.
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<Parent> parent) {
+        group_admission admission(state, parent, sizeof...(T));
         const auto deadline = parent.promise().deadline;
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            auto children = std::tuple{join_child<I>(
-                std::move(std::get<I>(tasks)), state, parent, deadline)...};
-            std::apply([](auto... child) { (child.submit(), ...); }, children);
+            auto children = std::tuple{join_child<I>(std::move(std::get<I>(tasks)), &state, deadline)...};
+            std::apply([&](auto&... child) {
+                (void)(admission.send([&] { child.submit(); }) && ...);
+            }, children);
         }(std::index_sequence_for<T...>{});
+        return admission.finish();
     }
+
     void await_resume() const noexcept {}
 };
 
 template<class... T>
 flow<std::tuple<result<T>...>> join(std::tuple<flow<T>...> tasks) {
     join_state<T...> state;
-    // Keep ownership in the named coroutine parameter. GCC 12 can
-    // destroy a moved aggregate awaiter twice when it owns the tuple.
-    co_await join_await<T...>{tasks, &state};
+    // GCC 12 can destroy a moved aggregate awaiter twice when it owns the tuple.
+    co_await join_await<T...>{tasks, state};
+    if (auto failure = state.failure()) co_await failure_await{*failure};
     co_return std::apply([](auto&... entry) { return std::tuple{std::move(*entry)...}; }, state.outputs);
 }
 

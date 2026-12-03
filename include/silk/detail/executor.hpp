@@ -134,17 +134,22 @@ class executor {
         }
     };
 
+    struct worker_slot {
+        work_deque queue;
+        mailbox completed;
+        unsigned pins = 0;
+        unsigned substitutes = 0;
+    };
+
     inline static thread_local worker_context* current_ = nullptr;
-    std::vector<std::unique_ptr<work_deque>> queues_;
-    std::vector<std::unique_ptr<mailbox>> mailboxes_;
+    std::vector<std::unique_ptr<worker_slot>> slots_;
     std::unique_ptr<worker_events> event_owner_;
     std::atomic<worker_events*> events_{nullptr};
     std::vector<std::jthread> cores_;
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::uintptr_t> incoming_;
-    unsigned pinned_ = 0;
-    unsigned substitutes_ = 0;
+    unsigned living_substitutes_ = 0;
     std::atomic<bool> stopping_{false};
     std::atomic<unsigned> idle_{0};
     std::atomic<std::uint64_t> epoch_{0};
@@ -159,9 +164,11 @@ class executor {
         }
     }
 
-    std::uintptr_t next() {
-        if (const auto item = current_->pop_ready()) return item;
-        if (const auto item = mailboxes_[current_->index]->pop()) return item;
+    std::uintptr_t next(bool prioritize_shared = false) {
+        if (!prioritize_shared) {
+            if (const auto item = current_->pop_ready()) return item;
+        }
+        if (const auto item = slots_[current_->index]->completed.pop()) return item;
         if (current_->local) {
             if (const auto item = current_->local->pop()) return item;
         }
@@ -173,23 +180,26 @@ class executor {
                 return item;
             }
         }
-        for (auto& queue : queues_) {
-            if (queue.get() != current_->local) {
-                if (const auto item = queue->steal()) return item;
+        for (auto& slot : slots_) {
+            if (&slot->queue != current_->local) {
+                if (const auto item = slot->queue.steal()) return item;
             }
         }
-        return 0;
+        return prioritize_shared ? current_->pop_ready() : 0;
     }
 
     void worker(work_deque* local, unsigned index) {
         worker_context context{this, local, index};
         current_ = &context;
         unsigned consecutive = 0;
+        bool prioritize_shared = false;
+        bool substitute_slot_released = false;
+        auto& slot = *slots_[index];
         std::chrono::steady_clock::time_point end_of_batch;
         while (!stopping_.load(std::memory_order_acquire)) {
             auto* events = events_.load(std::memory_order_acquire);
             const auto epoch = epoch_.load(std::memory_order_seq_cst);
-            if (const auto item = next()) {
+            if (const auto item = next(std::exchange(prioritize_shared, false))) {
                 if (events && consecutive == 0) end_of_batch = std::chrono::steady_clock::now() +
                                                            std::chrono::microseconds(70);
                 execute(item);
@@ -198,6 +208,7 @@ class executor {
                         std::chrono::steady_clock::now() >= end_of_batch))) {
                     events->poll(index, false, epoch_, epoch);
                     consecutive = 0;
+                    prioritize_shared = true;
                 }
                 continue;
             }
@@ -222,13 +233,18 @@ class executor {
             };
             const bool awake = ready_.wait_for(lock, std::chrono::milliseconds(1), changed);
             idle_.fetch_sub(1, std::memory_order_relaxed);
-            if (!local && !awake && substitutes_ > pinned_) break;
+            if (!local && !awake && slot.substitutes > slot.pins) {
+                --slot.substitutes;
+                substitute_slot_released = true;
+                break;
+            }
         }
         current_ = nullptr;
         if (!local) {
             frame_slab::retire_cache();
             std::lock_guard lock(mutex_);
-            --substitutes_;
+            if (!substitute_slot_released) --slot.substitutes;
+            --living_substitutes_;
             ready_.notify_all();
         }
     }
@@ -258,16 +274,25 @@ class executor {
 public:
     explicit executor(unsigned size) {
         for (unsigned i = 0; i < size; ++i) {
-            queues_.push_back(std::make_unique<work_deque>());
-            mailboxes_.push_back(std::make_unique<mailbox>());
+            slots_.push_back(std::make_unique<worker_slot>());
         }
         cores_.reserve(size);
-        for (unsigned i = 0; i < size; ++i) {
-            cores_.emplace_back([this, i] { worker(queues_[i].get(), i); });
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+#endif
+            for (unsigned i = 0; i < size; ++i) {
+                cores_.emplace_back([this, i] { worker(&slots_[i]->queue, i); });
+            }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        } catch (...) {
+            stop_cores();
+            throw;
         }
+#endif
     }
 
-    ~executor() {
+private:
+    void stop_cores() noexcept {
         {
             std::lock_guard lock(mutex_);
             stopping_.store(true, std::memory_order_release);
@@ -276,8 +301,13 @@ public:
         interrupt_all();
         ready_.notify_all();
         cores_.clear();
+    }
+
+public:
+    ~executor() {
+        stop_cores();
         std::unique_lock lock(mutex_);
-        ready_.wait(lock, [&] { return substitutes_ == 0; });
+        ready_.wait(lock, [&] { return living_substitutes_ == 0; });
         lock.unlock();
         event_owner_.reset();
     }
@@ -292,7 +322,7 @@ public:
         return pool;
     }
 
-    [[nodiscard]] unsigned size() const noexcept { return static_cast<unsigned>(queues_.size()); }
+    [[nodiscard]] unsigned size() const noexcept { return static_cast<unsigned>(slots_.size()); }
     [[nodiscard]] bool on_worker() const noexcept { return current_ && current_->owner == this; }
     [[nodiscard]] bool has_idle_worker() const noexcept {
         return idle_.load(std::memory_order_relaxed) != 0;
@@ -319,14 +349,14 @@ public:
 
     bool has_mail(unsigned index) const noexcept {
         return (current_ && current_->index == index && current_->has_ready()) ||
-               mailboxes_[index]->pending.load(std::memory_order_acquire);
+               slots_[index]->completed.pending.load(std::memory_order_acquire);
     }
 
     void post_on(unsigned index, std::coroutine_handle<> handle) {
         const auto item = reinterpret_cast<std::uintptr_t>(handle.address());
         const auto local = current_ && current_->local && current_->index == index;
         if (local && current_->push_ready(item)) return;
-        mailboxes_[index]->push(item);
+        slots_[index]->completed.push(item);
         if (local) return;
         epoch_.fetch_add(1, std::memory_order_seq_cst);
         if (auto* events = events_.load(std::memory_order_acquire)) events->interrupt(index);
@@ -354,40 +384,38 @@ public:
 
     class blocked_worker {
         executor* pool_;
+        unsigned index_ = 0;
 
     public:
         explicit blocked_worker(executor& pool) : pool_(pool.on_worker() ? &pool : nullptr) {
             if (!pool_) return;
-            const auto index = current_->index;
-            // Completion affinity follows the logical worker when its
-            // calling thread is pinned in a native callback.
-            while (const auto item = current_->pop_ready()) pool_->mailboxes_[index]->push(item);
-            std::lock_guard lock(pool_->mutex_);
-            {
-                ++pool_->substitutes_;
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-                try {
-                    std::thread([owner = pool_, index] { owner->worker(nullptr, index); }).detach();
-                } catch (...) {
-                    --pool_->substitutes_;
-                    throw;
-                }
-#else
-                std::thread([owner = pool_, index] { owner->worker(nullptr, index); }).detach();
-#endif
+            index_ = current_->index;
+            auto& slot = *pool_->slots_[index_];
+            // Move affine completions before the original thread enters its
+            // native wait. The substitute keeps the same logical shard.
+            while (current_->has_ready()) {
+                slot.completed.push(current_->ready[current_->head % worker_context::capacity]);
+                ++current_->head;
             }
-            ++pool_->pinned_;
+            std::lock_guard lock(pool_->mutex_);
+            if (slot.substitutes <= slot.pins) {
+                const auto index = index_;
+                std::thread([owner = pool_, index] { owner->worker(nullptr, index); }).detach();
+                ++slot.substitutes;
+                ++pool_->living_substitutes_;
+            }
+            ++slot.pins;
         }
 
         ~blocked_worker() {
             if (!pool_) return;
             std::lock_guard lock(pool_->mutex_);
-            --pool_->pinned_;
+            --pool_->slots_[index_]->pins;
             pool_->ready_.notify_all();
         }
+
         blocked_worker(const blocked_worker&) = delete;
     };
-
 
     template<class Left, class Right>
     void fork_join(Left&& left, Right&& right) {
@@ -446,6 +474,80 @@ public:
 
 inline std::size_t default_grain = 4096;
 inline std::size_t default_window = 64;
+
+template<class Work>
+void for_ranges(executor* pool, std::size_t first, std::size_t last,
+                std::size_t grain, const Work& work, bool force_split = false) {
+    if (pool && !force_split) {
+        while (last - first > grain && !pool->has_idle_worker()) {
+            work(first, first + grain);
+            first += grain;
+            executor::heartbeat();
+        }
+    }
+    if (!pool || last - first <= grain) {
+        work(first, last);
+        if (pool) executor::heartbeat();
+        return;
+    }
+    const auto middle = first + (last - first) / 2;
+    pool->fork_join(
+        [&] { for_ranges(pool, first, middle, grain, work); },
+        [&] { for_ranges(pool, middle, last, grain, work); });
+}
+
+template<class T, class Work>
+T sum_workers(executor& pool, std::size_t first, std::size_t last, const Work& work) {
+    if (last - first == 1) return work(first);
+    const auto middle = first + (last - first) / 2;
+    T left{};
+    T right{};
+    pool.fork_join(
+        [&] { left = sum_workers<T>(pool, first, middle, work); },
+        [&] { right = sum_workers<T>(pool, middle, last, work); });
+    return std::move(left) + std::move(right);
+}
+
+template<class T, class Work>
+T sum_ranges(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
+    if (!pool) return work(std::size_t(0), n);
+    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
+    std::atomic<std::size_t> next{0};
+    return sum_workers<T>(*pool, 0, workers, [&](std::size_t) {
+        T result{};
+        for (;;) {
+            const auto tile = next.fetch_add(1, std::memory_order_relaxed);
+            if (tile > (n - 1) / grain) break;
+            const auto first = tile * grain;
+            result = std::move(result) + work(first, first + std::min(grain, n - first));
+            executor::heartbeat();
+        }
+        return result;
+    });
+}
+
+template<class T, class Work>
+T sum_contiguous(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
+    if (!pool) return work(std::size_t(0), n);
+    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
+    const auto width = n / workers;
+    const auto remainder = n % workers;
+    return sum_workers<T>(*pool, 0, workers, [&](std::size_t index) {
+        const auto first = index * width + std::min(index, remainder);
+        auto result = work(first, first + width + (index < remainder));
+        executor::heartbeat();
+        return result;
+    });
+}
+
+inline std::size_t grain_size() noexcept { return default_grain; }
+
+inline executor* pool_for(std::size_t n, std::size_t grain) {
+    if (n <= grain) return nullptr;
+    auto& pool = executor::get();
+    return pool.size() > 1 ? &pool : nullptr;
+}
+
 
 } // namespace detail
 

@@ -141,8 +141,8 @@ public:
         const auto tail = acquire(cq_tail_);
         while (head != tail) {
             const auto completion = cqes_[head & *cq_mask_];
-            if (!done(completion.user_data, completion.res)) break;
             ++head;
+            done(completion.user_data, completion.res);
         }
         publish(cq_head_, head);
     }

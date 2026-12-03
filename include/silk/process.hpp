@@ -303,7 +303,9 @@ bool register_kernel(const char* name) {
         auto& wire = *static_cast<layout*>(memory);
         auto progress = std::atomic_ref(wire.completed);
         const auto first = progress.load(std::memory_order_acquire);
-        for (auto i = first; i < wire.end; ++i) {
+        const auto limit = wire.end;
+        if (first > limit || limit > layout::capacity) std::terminate();
+        for (auto i = first; i < limit; ++i) {
             auto& slot = wire.work[i];
             auto input = std::bit_cast<typename layout::input>(slot.in);
             if constexpr (std::is_void_v<typename layout::output>) {
@@ -392,15 +394,30 @@ public:
     }
 
     bool exchange(char command) noexcept {
-        char reply = 0;
 #if defined(_WIN32)
-        return byte_write(input_, command) && byte_read(output_, reply) && reply == 'd';
+        return byte_write(input_, command) && receive('d');
 #else
-        return byte_write(socket_, command) && byte_read(socket_, reply) && reply == 'd';
+        return byte_write(socket_, command) && receive('d');
 #endif
     }
 
     bool spawn(std::string_view name, const shm_name& region) {
+        if (launch(name, region) && receive('r')) return true;
+        reset();
+        return false;
+    }
+
+private:
+    bool receive(char marker) noexcept {
+        char reply = 0;
+#if defined(_WIN32)
+        return byte_read(output_, reply) && reply == marker;
+#else
+        return byte_read(socket_, reply) && reply == marker;
+#endif
+    }
+
+    bool launch(std::string_view name, const shm_name& region) {
 #if defined(_WIN32)
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE child_input = nullptr;
@@ -533,51 +550,64 @@ public:
         return pool;
     }
 
-    std::size_t size() const noexcept { return lanes_.size(); }
-
     result<Out> run(std::size_t index, const In& input) {
-        auto& lane = *lanes_[index % size()];
+        auto& lane = *lanes_[index % lanes_.size()];
         std::lock_guard lock(lane.mutex);
         result<Out> output(error{fault_kind::resource_exhausted});
-        dispatch(lane, 1, 'w', [&](std::size_t) -> const In& { return input; },
-                 [&](std::size_t, result<Out> value) { output = std::move(value); });
+        const auto bytes = std::as_bytes(std::span{&input, std::size_t{1}});
+        dispatch(lane, bytes, 'w', [&](std::size_t, result<Out> value) { output = std::move(value); });
         return output;
     }
 
     template<class Input, class Emit>
-    void run_batch(std::size_t index, std::size_t count, Input input, Emit emit) {
-        auto& lane = *lanes_[index];
-        std::lock_guard lock(lane.mutex);
-        struct release_mappings {
-            worker_process& process;
-            ~release_mappings() {
-                if (process.running() && !process.exchange('u')) process.reset();
-            }
-        } cleanup{lane.process};
-
-        const auto stride = size();
-        while (index < count) {
-            const auto length = std::min(layout::capacity, 1 + (count - 1 - index) / stride);
-            dispatch(lane, length, 'b',
-                     [&](std::size_t offset) -> decltype(auto) { return input(index + offset * stride); },
-                     [&](std::size_t offset, result<Out> value) { emit(index + offset * stride, std::move(value)); });
-            index += length * stride;
-        }
+    void collect(std::size_t count, Input input, Emit emit) {
+        const auto active = std::min(count, lanes_.size());
+        for_ranges(pool_for(active, 1), 0, active, 1, [&](auto first, auto last) {
+            for (auto index = first; index < last; ++index) collect_lane(index, count, input, emit);
+        }, true);
     }
 
 private:
     template<class Input, class Emit>
-    void dispatch(lane& lane, std::size_t length, char command, Input input, Emit emit) {
+    void collect_lane(std::size_t index, std::size_t count, const Input& input, const Emit& emit) {
+        auto& lane = *lanes_[index];
+        const auto stride = lanes_.size();
+        const auto capacity = std::min(layout::capacity, 1 + (count - 1 - index) / stride);
+        std::vector<std::byte> inputs(capacity * sizeof(In));
+        std::vector<std::optional<result<Out>>> outputs(capacity);
+        while (index < count) {
+            const auto length = std::min(layout::capacity, 1 + (count - 1 - index) / stride);
+            for (std::size_t i = 0; i < length; ++i) {
+                // Range dereference may execute user code and reenter this pool.
+                const In& value = input(index + i * stride);
+                std::memcpy(inputs.data() + i * sizeof(In), &value, sizeof(In));
+            }
+            {
+                std::lock_guard lock(lane.mutex);
+                dispatch(lane, std::span(inputs).first(length * sizeof(In)), 'b',
+                         [&](std::size_t i, result<Out> value) { outputs[i].emplace(std::move(value)); });
+                if (lane.process.running() && !lane.process.exchange('u')) lane.process.reset();
+            }
+            for (std::size_t i = 0; i < length; ++i) {
+                emit(index + i * stride, std::move(*outputs[i]));
+                outputs[i].reset();
+            }
+            index += length * stride;
+        }
+    }
+
+    template<class Emit>
+    void dispatch(lane& lane, std::span<const std::byte> input, char command, Emit emit) {
+        const auto length = static_cast<std::uint32_t>(input.size() / sizeof(In));
         if (!name_ || (!lane.region.data() && !lane.region.create(sizeof(layout)))) {
             for (std::size_t i = 0; i < length; ++i) emit(i, error{fault_kind::resource_exhausted});
             return;
         }
         auto& wire = *static_cast<layout*>(lane.region.data());
         for (std::size_t i = 0; i < length; ++i) {
-            const In& value = input(i);
-            std::memcpy(wire.work[i].in.data(), &value, sizeof(In));
+            std::memcpy(wire.work[i].in.data(), input.data() + i * sizeof(In), sizeof(In));
         }
-        wire.end = static_cast<std::uint32_t>(length);
+        wire.end = length;
         auto progress = std::atomic_ref(wire.completed);
         std::uint32_t next = 0;
         while (next < length) {
@@ -588,13 +618,17 @@ private:
             progress.store(next, std::memory_order_release);
             const bool acknowledged = lane.process.exchange(command);
             if (!acknowledged) lane.process.reset();
-            const auto completed = std::clamp(progress.load(std::memory_order_acquire), next, wire.end);
+            const auto completed = progress.load(std::memory_order_acquire);
+            if (completed < next || completed > length || (acknowledged && completed != length)) {
+                lane.process.reset();
+                for (; next < length; ++next) emit(next, error{fault_kind::worker_crashed});
+                return;
+            }
             for (; next < completed; ++next) {
                 if constexpr (std::is_void_v<Out>) emit(next, result<Out>{});
                 else emit(next, result<Out>::success(std::bit_cast<Out>(wire.work[next].out)));
             }
             if (next < length) {
-                if (acknowledged) lane.process.reset();
                 emit(next++, error{fault_kind::worker_crashed});
             }
             if (!lane.process.running()) (void)lane.process.spawn(name_, lane.region.name);
@@ -631,7 +665,7 @@ private:
     for (const auto& entry : detail::kernels()) {
         if (std::string_view(argv[2]) != entry.name) continue;
         detail::shared_region region;
-        if (!region.open(name, entry.size)) return 127;
+        if (!region.open(name, entry.size) || !detail::byte_write(out, 'r')) return 127;
         char command;
         while (detail::byte_read(in, command)) {
             if (command == 'b' || command == 'w') entry.invoke(region.data());

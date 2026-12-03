@@ -27,22 +27,16 @@ struct transfer {
 
 #if defined(__linux__)
     bool socket_ready() noexcept {
-        if (request.deadline != detail::clock::time_point::max() &&
-            request.deadline <= detail::clock::now()) {
+        if (detail::deadline_elapsed(request.deadline)) {
             request.value = error{fault_kind::timed_out};
             return true;
         }
-        ssize_t transferred;
-        do {
-            transferred = request.kind == detail::io_kind::read
-                ? ::recv(request.fd, request.buffer, request.size, MSG_DONTWAIT)
-                : ::send(request.fd, request.buffer, request.size, MSG_DONTWAIT | MSG_NOSIGNAL);
-        } while (transferred < 0 && errno == EINTR);
+        const auto transferred = detail::socket_transfer(request, request.fd);
         if (transferred >= 0) {
             request.value = static_cast<std::size_t>(transferred);
             return true;
         }
-        const auto code = errno;
+        const auto code = static_cast<int>(-transferred);
         if (code == ENOTSOCK) return false;
         request.socket = true;
         if (code == EAGAIN || code == EWOULDBLOCK) {
@@ -66,7 +60,7 @@ struct transfer {
         // syscall never transfers buffer ownership to the kernel.
         if (request.socket) {
             auto& port = detail::reactor::for_request(request.fd);
-            if (port.batches_sockets()) return port.enqueue(request);
+            if (port.uses_uring()) return port.enqueue(request);
         }
         if (socket_ready()) return false;
 #endif
@@ -117,16 +111,11 @@ struct exchange_await {
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
         auto& reactor = detail::reactor::for_request(request.fd);
-        if (request.size && following.size && reactor.batches_sockets()) {
+        if (request.size && following.size && reactor.uses_uring()) {
             request.handle = handle;
             request.deadline = handle.promise().deadline;
             request.socket = true;
             request.following = &following;
-            if (request.deadline != detail::clock::time_point::max() &&
-                request.deadline <= detail::clock::now()) {
-                request.value = error{fault_kind::timed_out};
-                return handle;
-            }
             if (auto outcome = detail::try_exchange(request)) {
                 request.value = *outcome;
                 return handle;

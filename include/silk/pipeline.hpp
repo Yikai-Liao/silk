@@ -98,86 +98,9 @@ auto hold_item(T&& value) {
     return pipe_item<T>{std::forward<T>(value)};
 }
 
-template<class Work>
-void for_ranges(executor* pool, std::size_t first, std::size_t last,
-                std::size_t grain, const Work& work, bool force_split = false) {
-    if (pool && !force_split) {
-        while (last - first > grain && !pool->has_idle_worker()) {
-            work(first, first + grain);
-            first += grain;
-            executor::heartbeat();
-        }
-    }
-    if (!pool || last - first <= grain) {
-        work(first, last);
-        if (pool) executor::heartbeat();
-        return;
-    }
-    const auto middle = first + (last - first) / 2;
-    pool->fork_join(
-        [&] { for_ranges(pool, first, middle, grain, work); },
-        [&] { for_ranges(pool, middle, last, grain, work); });
-}
-
-template<class T, class Work>
-T sum_workers(executor& pool, std::size_t first, std::size_t last, const Work& work) {
-    if (last - first == 1) return work(first);
-    const auto middle = first + (last - first) / 2;
-    T left{};
-    T right{};
-    pool.fork_join(
-        [&] { left = sum_workers<T>(pool, first, middle, work); },
-        [&] { right = sum_workers<T>(pool, middle, last, work); });
-    return std::move(left) + std::move(right);
-}
-
-template<class T, class Work>
-T sum_ranges(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
-    if (!pool) return work(std::size_t(0), n);
-    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
-    std::atomic<std::size_t> next{0};
-    return sum_workers<T>(*pool, 0, workers, [&](std::size_t) {
-        T result{};
-        for (;;) {
-            const auto tile = next.fetch_add(1, std::memory_order_relaxed);
-            if (tile > (n - 1) / grain) break;
-            const auto first = tile * grain;
-            result = std::move(result) + work(first, first + std::min(grain, n - first));
-            executor::heartbeat();
-        }
-        return result;
-    });
-}
-
-template<class T, class Work>
-T sum_contiguous(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
-    if (!pool) return work(std::size_t(0), n);
-    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
-    const auto width = n / workers;
-    const auto remainder = n % workers;
-    return sum_workers<T>(*pool, 0, workers, [&](std::size_t index) {
-        const auto first = index * width + std::min(index, remainder);
-        auto result = work(first, first + width + (index < remainder));
-        executor::heartbeat();
-        return result;
-    });
-}
-
-inline std::size_t grain_size() noexcept { return default_grain; }
-
-inline executor* pool_for(std::size_t n, std::size_t grain) {
-    if (n <= grain) return nullptr;
-    auto& pool = executor::get();
-    return pool.size() > 1 ? &pool : nullptr;
-}
-
-struct lane_completion : flow_terminal {
-    std::atomic<std::size_t> remaining;
-    std::coroutine_handle<> parent;
-    std::mutex mutex;
-    std::optional<error> failure;
-
-    explicit lane_completion(std::size_t count) noexcept : flow_terminal{&complete}, remaining(count) {}
+struct lane_completion : flow_terminal, completion_group {
+    explicit lane_completion(std::size_t count) noexcept
+        : flow_terminal{&complete}, completion_group(count) {}
 
     static std::coroutine_handle<> complete(flow_terminal& terminal, flow_state& state) noexcept {
         auto& group = static_cast<lane_completion&>(terminal);
@@ -185,12 +108,8 @@ struct lane_completion : flow_terminal {
         auto root = std::coroutine_handle<flow_promise<void>>::from_promise(
             static_cast<flow_promise<void>&>(state));
         root.destroy();
-        if (error) {
-            std::lock_guard lock(group.mutex);
-            if (!group.failure) group.failure = *error;
-        }
-        if (group.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) return group.parent;
-        return std::noop_coroutine();
+        if (error) group.record(*error);
+        return group.arrive();
     }
 };
 
@@ -203,21 +122,23 @@ struct start_lanes {
 
     bool await_ready() const noexcept { return count == 0; }
 
-    void await_suspend(std::coroutine_handle<> parent) {
-        const auto group = affinity_group;
-        auto& sink = completion;
-        auto& pool = executor::get();
-        // Allocate before handing any frame to workers. A failed allocation
-        // leaves all already-created tasks owned here.
-        std::vector<flow<>> tasks;
-        tasks.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) tasks.push_back(fn(i));
-        sink.parent = parent;
-        for (std::size_t i = 0; i < tasks.size(); ++i) {
-            const auto handle = flow_start::attach(std::move(tasks[i]), sink);
-            if (group) pool.post_on(static_cast<unsigned>((i / group) % pool.size()), handle);
-            else pool.post(handle);
+    template<class Parent>
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<Parent> parent) {
+        group_admission admission(completion, parent, count);
+        const auto deadline = parent.promise().deadline;
+        {
+            // Prepare the descriptors before any worker can claim them.
+            std::vector<flow<>> tasks;
+            tasks.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) tasks.push_back(fn(i));
+            const auto workers = executor::get().size();
+            for (std::size_t i = 0; i < tasks.size(); ++i) {
+                const std::optional<unsigned> worker = affinity_group ?
+                    std::optional(static_cast<unsigned>((i / affinity_group) % workers)) : std::nullopt;
+                if (!admission.send([&] { flow_start::submit(tasks[i], completion, deadline, worker); })) break;
+            }
         }
+        return admission.finish();
     }
 
     void await_resume() const noexcept {}
@@ -227,7 +148,7 @@ template<class Fn>
 flow<> lanes(Fn& fn, std::size_t count, std::size_t affinity_group = 0) {
     lane_completion completion(count);
     co_await start_lanes<Fn>{fn, count, completion, affinity_group};
-    if (completion.failure) co_await fail(*completion.failure);
+    if (auto failure = completion.failure()) co_await fail(*failure);
 }
 
 template<class R>
@@ -326,13 +247,15 @@ class pipe_chain {
             const auto count = size();
             const auto grain = detail::grain_size();
             auto* pool = detail::pool_for(count, grain);
-            return detail::sum_ranges<Acc>(pool, count, grain, [&](auto first, auto last) {
+            const auto work = [&](auto first, auto last) {
                 Acc part{};
                 scan_indexed(first, last, [&](auto&& value) {
                     std::invoke(modify, part, std::forward<decltype(value)>(value));
                 });
                 return part;
-            });
+            };
+            if constexpr (std::is_arithmetic_v<Acc>) return detail::sum_ranges<Acc>(pool, count, grain, work);
+            else return detail::sum_contiguous<Acc>(pool, count, grain, work);
         } else {
             scan([&](auto&& value) {
                 std::invoke(modify, initial, std::forward<decltype(value)>(value));
@@ -432,7 +355,12 @@ class pipe_chain {
                     auto outcome = co_await attempt(io::read(*fd, buffer.writable()).timeout(wait));
                     if (outcome) {
                         buffer.truncate(outcome.value());
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+                        try { apply<read_index + 1, end>(std::move(buffer), forward, i); }
+                        catch (...) { failure_for_item = error{fault_kind::exception}; }
+#else
                         apply<read_index + 1, end>(std::move(buffer), forward, i);
+#endif
                     } else {
                         failure_for_item = outcome.error();
                     }
@@ -572,12 +500,17 @@ public:
         return total(std::size_t{}, [](auto& part, auto&&) { ++part; });
     }
 
+    // Asynchronous ordered terminals retain emitted values beyond the source
+    // buffer's lifetime. Their outputs must own data read from the packet.
     template<class Acc, class Fn>
     [[nodiscard]] auto reduce(Acc initial, Fn fn) {
         auto fold = [&](auto&& value) {
             initial = std::invoke(fn, std::move(initial), std::forward<decltype(value)>(value));
         };
         if constexpr (suspends) {
+            static_assert(!reads || !(std::is_reference_v<output> || std::is_pointer_v<element> ||
+                                       std::ranges::view<element>),
+                          "ordered async terminals require owning packet projections");
             const auto n = size();
             const auto width = std::min(n, detail::default_window);
             auto entries = std::make_unique<std::optional<element>[]>(width);
@@ -614,19 +547,12 @@ public:
             output.resize(n, error{fault_kind::resource_exhausted});
             if (n == 0) return output;
             using stage = std::tuple_element_t<0, std::tuple<Stages...>>;
-            auto& processes = detail::isolated_pool<stage::kernel>::instance();
-            const auto active = std::min(n, processes.size());
-            const auto grain = std::size_t(1);
             auto start = std::ranges::begin(range_);
-            detail::for_ranges(detail::pool_for(active, grain), 0, active, grain, [&](auto first, auto last) {
-                for (auto lane = first; lane < last; ++lane) {
-                    processes.run_batch(lane, n,
-                        [&](std::size_t i) -> decltype(auto) {
-                            return start[static_cast<std::ranges::range_difference_t<R>>(i)];
-                        },
-                        [&](std::size_t i, element value) { output[i] = std::move(value); });
-                }
-            }, true);
+            detail::isolated_pool<stage::kernel>::instance().collect(n,
+                [&](std::size_t i) -> decltype(auto) {
+                    return start[static_cast<std::ranges::range_difference_t<R>>(i)];
+                },
+                [&](std::size_t i, element value) { output[i] = std::move(value); });
             return output;
         } else {
             if constexpr (std::ranges::sized_range<R>) output.reserve(std::ranges::size(range_));

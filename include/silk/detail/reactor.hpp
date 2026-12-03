@@ -98,6 +98,22 @@ struct io_request {
         : kind(kind), fd(fd), buffer(buffer), size(size) {}
 };
 
+#if !defined(_WIN32)
+inline ssize_t socket_transfer(const io_request& request, int fd) noexcept {
+    ssize_t count;
+    do {
+        count = request.kind == io_kind::read
+            ? ::recv(fd, request.buffer, request.size, MSG_DONTWAIT)
+            : ::send(fd, request.buffer, request.size, MSG_DONTWAIT
+#if defined(MSG_NOSIGNAL)
+                       | MSG_NOSIGNAL
+#endif
+            );
+    } while (count < 0 && errno == EINTR);
+    return count < 0 ? -errno : count;
+}
+#endif
+
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
 // An exact socket exchange holds one request through all its short transfers
 // and changes direction only after the first buffer is complete.
@@ -120,18 +136,13 @@ inline std::optional<result<std::size_t>> advance_exchange(io_request& request, 
 
 inline std::optional<result<std::size_t>> try_exchange(io_request& request) {
     for (;;) {
-        ssize_t count;
-        if (request.kind == io_kind::read) {
-            count = ::recv(request.fd, request.buffer, request.size, MSG_DONTWAIT);
-        } else {
-            count = ::send(request.fd, request.buffer, request.size, MSG_DONTWAIT | MSG_NOSIGNAL);
-        }
+        if (deadline_elapsed(request.deadline)) return error{fault_kind::timed_out};
+        const auto count = socket_transfer(request, request.fd);
         if (count >= 0) {
             if (auto value = advance_exchange(request, static_cast<std::size_t>(count))) return value;
             continue;
         }
-        const auto status = errno;
-        if (status == EINTR) continue;
+        const auto status = static_cast<int>(-count);
         if (status != EAGAIN && status != EWOULDBLOCK) return error{fault_kind::io_error, status};
         request.socket_would_block = true;
         return std::nullopt;
@@ -165,7 +176,7 @@ class reactor {
     std::atomic<bool> restages_pending_{false};
     io_request* restages_ = nullptr;
 #endif
-    int port_ = ::epoll_create1(EPOLL_CLOEXEC);
+    int port_ = -1;
     int event_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 #elif defined(__APPLE__)
     int port_ = ::kqueue();
@@ -175,7 +186,7 @@ class reactor {
     void ready(std::coroutine_handle<> handle) {
         auto& pool = executor::get();
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) {
+        if (uses_uring()) {
             pool.post_on(*executor::current_worker(), handle);
             return;
         }
@@ -251,7 +262,7 @@ class reactor {
     }
 
     void admit(io_request& request) {
-        if (request.deadline != clock::time_point::max() && request.deadline <= clock::now()) {
+        if (deadline_elapsed(request.deadline)) {
             finish(request, error{fault_kind::timed_out});
             return;
         }
@@ -259,7 +270,7 @@ class reactor {
             request.alarm = deadlines_.emplace(request.deadline, &request);
         }
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available() && request.deadline == clock::time_point::max()) {
+        if (uses_uring() && request.deadline == clock::time_point::max()) {
             // No cancel operation can outlive a request without a deadline.
             // Its CQE can refer directly to the suspended frame.
             request.id = reinterpret_cast<std::uintptr_t>(&request);
@@ -303,7 +314,7 @@ class reactor {
             if (request->failure_target) {
                 // The error can destroy arbitrary protocol locals. Resume
                 // after leaving the reactor's critical section.
-                ready(reject_timer(request->failure_target).handle);
+                reject_timer(request->failure_target).submit_to([&](auto handle) { ready(handle); });
             } else {
                 ready(request->handle);
             }
@@ -378,28 +389,23 @@ class reactor {
         else retire(*request, error{fault_kind::io_error, static_cast<int>(GetLastError())});
     }
 #else
+    static ssize_t file_transfer(const io_request& request, int fd) noexcept {
+        ssize_t count;
+        do {
+            count = request.kind == io_kind::read
+                ? ::read(fd, request.buffer, request.size)
+                : ::write(fd, request.buffer, request.size);
+        } while (count < 0 && errno == EINTR);
+        return count < 0 ? -errno : count;
+    }
+
     void readiness(io_request& request) {
         const auto fd = request.watched == -1 ? request.fd : request.watched;
-        ssize_t transferred;
-        do {
-            if (request.socket) {
-                transferred = request.kind == io_kind::read
-                    ? ::recv(fd, request.buffer, request.size, MSG_DONTWAIT)
-                    : ::send(fd, request.buffer, request.size, MSG_DONTWAIT
-#if defined(MSG_NOSIGNAL)
-                             | MSG_NOSIGNAL
-#endif
-                    );
-            } else {
-                transferred = request.kind == io_kind::read
-                    ? ::read(fd, request.buffer, request.size)
-                    : ::write(fd, request.buffer, request.size);
-            }
-        } while (transferred < 0 && errno == EINTR);
+        auto transferred = request.socket ? socket_transfer(request, fd) : file_transfer(request, fd);
         if (transferred >= 0) {
             retire(request, static_cast<std::size_t>(transferred));
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            retire(request, error{fault_kind::io_error, errno});
+        } else if (transferred != -EAGAIN && transferred != -EWOULDBLOCK) {
+            retire(request, error{fault_kind::io_error, static_cast<int>(-transferred)});
         } else if (request.watched == -1) {
             watch(request);
         }
@@ -455,7 +461,6 @@ class reactor {
                 auto* request = id & 1u ? active_.at(id) : reinterpret_cast<io_request*>(id);
                 complete_transfer(*request, output);
             }
-            return true;
         });
     }
 
@@ -483,12 +488,13 @@ class reactor {
     }
 
     void interrupt() noexcept {
-        if (sleeping_.exchange(false, std::memory_order_seq_cst)) wake();
+        if (sleeping_.load(std::memory_order_seq_cst) &&
+            sleeping_.exchange(false, std::memory_order_seq_cst)) wake();
     }
 
     bool poll_ring(unsigned index, bool block, const std::atomic<std::uint64_t>& epoch,
                    std::uint64_t observed) {
-        if (!ring_.available()) return false;
+        if (!uses_uring()) return false;
         if (!block && !ring_.ready() && !ring_.kernel_work() &&
             !inbox_.load(std::memory_order_relaxed) && !timer_inbox_.load(std::memory_order_relaxed) &&
             !timers_pending_.load(std::memory_order_relaxed) &&
@@ -501,7 +507,9 @@ class reactor {
         if (ring_.ready()) drain_ring();
         while (auto* request = restages_) {
             restages_ = request->next;
-            if (request->expired) retire(*request, error{fault_kind::timed_out});
+            if (request->expired || deadline_elapsed(request->deadline)) {
+                retire(*request, error{fault_kind::timed_out});
+            }
             else begin(*request);
         }
         restages_pending_.store(false, std::memory_order_relaxed);
@@ -540,7 +548,7 @@ class reactor {
             request.socket = ::getsockopt(request.fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0;
         }
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) {
+        if (uses_uring()) {
             auto& sqe = acquire_sqe();
             if (request.socket) {
                 sqe.opcode = request.kind == io_kind::read ? IORING_OP_RECV : IORING_OP_SEND;
@@ -577,7 +585,7 @@ class reactor {
 
     void cancel(io_request& request) {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) {
+        if (uses_uring()) {
             if (!request.kernel_pending) return;
             // Acquiring an SQE may drain the original CQE. Capture the ID
             // first and never touch the request after acquiring the SQE.
@@ -626,7 +634,9 @@ public:
 #if defined(_WIN32)
         if (!port_) return;
 #elif defined(__linux__)
-        if (port_ == -1 || event_ == -1) return;
+        if (event_ == -1 || uses_uring()) return;
+        port_ = ::epoll_create1(EPOLL_CLOEXEC);
+        if (port_ == -1) return;
         epoll_event event{};
         event.events = EPOLLIN;
         event.data.u64 = wake_id;
@@ -636,9 +646,6 @@ public:
         struct kevent change;
         EV_SET(&change, wake_id, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
         if (::kevent(port_, &change, 1, nullptr, 0, nullptr) < 0) return;
-#endif
-#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) return;
 #endif
         thread_ = std::jthread([this] { loop(); });
     }
@@ -664,9 +671,9 @@ public:
     static reactor& instance(native_handle fd = 0);
     static reactor& for_request(native_handle fd);
     
-    [[nodiscard]] bool batches_sockets() const noexcept {
+    [[nodiscard]] bool uses_uring() const noexcept {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        return ring_.available();
+        return event_ >= 0 && ring_.available();
 #else
         return false;
 #endif
@@ -679,7 +686,7 @@ public:
         return "kqueue";
 #elif defined(__linux__)
 #if !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (instance().ring_.available()) return "io_uring";
+        if (instance().uses_uring()) return "io_uring";
 #endif
         return "epoll";
 #endif
@@ -687,7 +694,7 @@ public:
 
     template<class Request>
     bool publish(std::atomic<Request*>& inbox, Request& request) {
-        const auto integrated = batches_sockets();
+        const auto integrated = uses_uring();
         if (!integrated && !thread_.joinable()) return false;
         auto* head = inbox.load(std::memory_order_relaxed);
         do {
@@ -696,7 +703,7 @@ public:
                                               std::memory_order_relaxed));
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
         if (integrated) {
-            if (sleeping_.load(std::memory_order_seq_cst)) interrupt();
+            interrupt();
             return true;
         }
 #endif
@@ -763,7 +770,7 @@ inline reactor& reactor::for_request(native_handle fd) {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
     if (auto index = executor::current_worker()) {
         auto& port = *service_bank::get().ports[*index];
-        if (port.ring_.available()) return port;
+        if (port.uses_uring()) return port;
     }
 #endif
     return instance(fd);

@@ -98,6 +98,10 @@ void synchronous() {
     std::atomic<int> sum{0};
     values | silk::par | silk::for_each([&](float x) { sum += static_cast<int>(x); });
     CHECK(sum == static_cast<int>(plain));
+    std::vector<std::string> strings(8193);
+    for (std::size_t i = 0; i < strings.size(); ++i) strings[i] = static_cast<char>('a' + i % 26);
+    const auto ordered = std::accumulate(strings.begin(), strings.end(), std::string{});
+    CHECK(silk::par(strings).sum() == ordered);
 }
 
 silk::flow<unsigned> async_plus_one(unsigned value) {
@@ -265,6 +269,30 @@ void reentrant() {
     CHECK(a + b + c + d + e + f + g + h == 56);
 }
 
+silk::flow<> wait_on_shard(std::atomic<unsigned>& entered, std::size_t index) {
+    while (entered.load(std::memory_order_acquire) < 2) co_await silk::co::sleep_for(1ms);
+    auto timers = [index](std::size_t lane) -> silk::flow<> {
+        if (lane == index) co_await silk::co::sleep_for(index == 0 ? 5ms : 40ms);
+    };
+    co_await silk::detail::lanes(timers, 2, 1);
+}
+
+silk::flow<> pin_shard(std::atomic<unsigned>& entered, std::size_t index) {
+    CHECK(silk::detail::executor::current_worker() == index);
+    entered.fetch_add(1, std::memory_order_release);
+    CHECK(silk::run(wait_on_shard(entered, index)));
+    co_return;
+}
+
+void independent_pins(unsigned threads) {
+    if (threads < 2) return;
+    for (int i = 0; i < 6; ++i) {
+        std::atomic<unsigned> entered{0};
+        auto create = [&](std::size_t index) { return pin_shard(entered, index); };
+        CHECK(silk::run(silk::detail::lanes(create, 2, 1)));
+    }
+}
+
 extern "C" int unsafe_kernel(silk::shm_span<const int> shard) {
     auto values = shard.local();
     if (values[0] < 0) {
@@ -295,6 +323,13 @@ void isolation() {
     CHECK(output[4].value() == 9);
     auto again = silk::par(shards | std::views::drop(4)).isolated<&unsafe_kernel>().collect();
     CHECK(again[0].value() == 9);
+    auto reenter = shards | std::views::transform([&](auto shard) {
+        auto inside = silk::par(shards | std::views::take(1)).isolated<&unsafe_kernel>().collect();
+        CHECK(inside.front().value() == 1);
+        return shard;
+    });
+    auto composed = silk::par(reenter).isolated<&unsafe_kernel>().collect();
+    CHECK(!composed[1] && composed.back().value() == 9);
 }
 
 silk::flow<int> recurse(int n) {
@@ -316,6 +351,7 @@ int main(int argc, char** argv) {
     protocols();
     batched_paths();
     reentrant();
+    independent_pins(nthreads);
     isolation();
     CHECK(silk::run(recurse(1024)).value() == 1024);
     std::cout << "PASS test_all backend=" << silk::io::backend()

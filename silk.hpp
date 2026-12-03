@@ -413,17 +413,22 @@ class executor {
         }
     };
 
+    struct worker_slot {
+        work_deque queue;
+        mailbox completed;
+        unsigned pins = 0;
+        unsigned substitutes = 0;
+    };
+
     inline static thread_local worker_context* current_ = nullptr;
-    std::vector<std::unique_ptr<work_deque>> queues_;
-    std::vector<std::unique_ptr<mailbox>> mailboxes_;
+    std::vector<std::unique_ptr<worker_slot>> slots_;
     std::unique_ptr<worker_events> event_owner_;
     std::atomic<worker_events*> events_{nullptr};
     std::vector<std::jthread> cores_;
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::uintptr_t> incoming_;
-    unsigned pinned_ = 0;
-    unsigned substitutes_ = 0;
+    unsigned living_substitutes_ = 0;
     std::atomic<bool> stopping_{false};
     std::atomic<unsigned> idle_{0};
     std::atomic<std::uint64_t> epoch_{0};
@@ -438,9 +443,11 @@ class executor {
         }
     }
 
-    std::uintptr_t next() {
-        if (const auto item = current_->pop_ready()) return item;
-        if (const auto item = mailboxes_[current_->index]->pop()) return item;
+    std::uintptr_t next(bool prioritize_shared = false) {
+        if (!prioritize_shared) {
+            if (const auto item = current_->pop_ready()) return item;
+        }
+        if (const auto item = slots_[current_->index]->completed.pop()) return item;
         if (current_->local) {
             if (const auto item = current_->local->pop()) return item;
         }
@@ -452,23 +459,26 @@ class executor {
                 return item;
             }
         }
-        for (auto& queue : queues_) {
-            if (queue.get() != current_->local) {
-                if (const auto item = queue->steal()) return item;
+        for (auto& slot : slots_) {
+            if (&slot->queue != current_->local) {
+                if (const auto item = slot->queue.steal()) return item;
             }
         }
-        return 0;
+        return prioritize_shared ? current_->pop_ready() : 0;
     }
 
     void worker(work_deque* local, unsigned index) {
         worker_context context{this, local, index};
         current_ = &context;
         unsigned consecutive = 0;
+        bool prioritize_shared = false;
+        bool substitute_slot_released = false;
+        auto& slot = *slots_[index];
         std::chrono::steady_clock::time_point end_of_batch;
         while (!stopping_.load(std::memory_order_acquire)) {
             auto* events = events_.load(std::memory_order_acquire);
             const auto epoch = epoch_.load(std::memory_order_seq_cst);
-            if (const auto item = next()) {
+            if (const auto item = next(std::exchange(prioritize_shared, false))) {
                 if (events && consecutive == 0) end_of_batch = std::chrono::steady_clock::now() +
                                                            std::chrono::microseconds(70);
                 execute(item);
@@ -477,6 +487,7 @@ class executor {
                         std::chrono::steady_clock::now() >= end_of_batch))) {
                     events->poll(index, false, epoch_, epoch);
                     consecutive = 0;
+                    prioritize_shared = true;
                 }
                 continue;
             }
@@ -501,13 +512,18 @@ class executor {
             };
             const bool awake = ready_.wait_for(lock, std::chrono::milliseconds(1), changed);
             idle_.fetch_sub(1, std::memory_order_relaxed);
-            if (!local && !awake && substitutes_ > pinned_) break;
+            if (!local && !awake && slot.substitutes > slot.pins) {
+                --slot.substitutes;
+                substitute_slot_released = true;
+                break;
+            }
         }
         current_ = nullptr;
         if (!local) {
             frame_slab::retire_cache();
             std::lock_guard lock(mutex_);
-            --substitutes_;
+            if (!substitute_slot_released) --slot.substitutes;
+            --living_substitutes_;
             ready_.notify_all();
         }
     }
@@ -537,16 +553,25 @@ class executor {
 public:
     explicit executor(unsigned size) {
         for (unsigned i = 0; i < size; ++i) {
-            queues_.push_back(std::make_unique<work_deque>());
-            mailboxes_.push_back(std::make_unique<mailbox>());
+            slots_.push_back(std::make_unique<worker_slot>());
         }
         cores_.reserve(size);
-        for (unsigned i = 0; i < size; ++i) {
-            cores_.emplace_back([this, i] { worker(queues_[i].get(), i); });
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+#endif
+            for (unsigned i = 0; i < size; ++i) {
+                cores_.emplace_back([this, i] { worker(&slots_[i]->queue, i); });
+            }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        } catch (...) {
+            stop_cores();
+            throw;
         }
+#endif
     }
 
-    ~executor() {
+private:
+    void stop_cores() noexcept {
         {
             std::lock_guard lock(mutex_);
             stopping_.store(true, std::memory_order_release);
@@ -555,8 +580,13 @@ public:
         interrupt_all();
         ready_.notify_all();
         cores_.clear();
+    }
+
+public:
+    ~executor() {
+        stop_cores();
         std::unique_lock lock(mutex_);
-        ready_.wait(lock, [&] { return substitutes_ == 0; });
+        ready_.wait(lock, [&] { return living_substitutes_ == 0; });
         lock.unlock();
         event_owner_.reset();
     }
@@ -571,7 +601,7 @@ public:
         return pool;
     }
 
-    [[nodiscard]] unsigned size() const noexcept { return static_cast<unsigned>(queues_.size()); }
+    [[nodiscard]] unsigned size() const noexcept { return static_cast<unsigned>(slots_.size()); }
     [[nodiscard]] bool on_worker() const noexcept { return current_ && current_->owner == this; }
     [[nodiscard]] bool has_idle_worker() const noexcept {
         return idle_.load(std::memory_order_relaxed) != 0;
@@ -598,14 +628,14 @@ public:
 
     bool has_mail(unsigned index) const noexcept {
         return (current_ && current_->index == index && current_->has_ready()) ||
-               mailboxes_[index]->pending.load(std::memory_order_acquire);
+               slots_[index]->completed.pending.load(std::memory_order_acquire);
     }
 
     void post_on(unsigned index, std::coroutine_handle<> handle) {
         const auto item = reinterpret_cast<std::uintptr_t>(handle.address());
         const auto local = current_ && current_->local && current_->index == index;
         if (local && current_->push_ready(item)) return;
-        mailboxes_[index]->push(item);
+        slots_[index]->completed.push(item);
         if (local) return;
         epoch_.fetch_add(1, std::memory_order_seq_cst);
         if (auto* events = events_.load(std::memory_order_acquire)) events->interrupt(index);
@@ -633,40 +663,38 @@ public:
 
     class blocked_worker {
         executor* pool_;
+        unsigned index_ = 0;
 
     public:
         explicit blocked_worker(executor& pool) : pool_(pool.on_worker() ? &pool : nullptr) {
             if (!pool_) return;
-            const auto index = current_->index;
-            // Completion affinity follows the logical worker when its
-            // calling thread is pinned in a native callback.
-            while (const auto item = current_->pop_ready()) pool_->mailboxes_[index]->push(item);
-            std::lock_guard lock(pool_->mutex_);
-            {
-                ++pool_->substitutes_;
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-                try {
-                    std::thread([owner = pool_, index] { owner->worker(nullptr, index); }).detach();
-                } catch (...) {
-                    --pool_->substitutes_;
-                    throw;
-                }
-#else
-                std::thread([owner = pool_, index] { owner->worker(nullptr, index); }).detach();
-#endif
+            index_ = current_->index;
+            auto& slot = *pool_->slots_[index_];
+            // Move affine completions before the original thread enters its
+            // native wait. The substitute keeps the same logical shard.
+            while (current_->has_ready()) {
+                slot.completed.push(current_->ready[current_->head % worker_context::capacity]);
+                ++current_->head;
             }
-            ++pool_->pinned_;
+            std::lock_guard lock(pool_->mutex_);
+            if (slot.substitutes <= slot.pins) {
+                const auto index = index_;
+                std::thread([owner = pool_, index] { owner->worker(nullptr, index); }).detach();
+                ++slot.substitutes;
+                ++pool_->living_substitutes_;
+            }
+            ++slot.pins;
         }
 
         ~blocked_worker() {
             if (!pool_) return;
             std::lock_guard lock(pool_->mutex_);
-            --pool_->pinned_;
+            --pool_->slots_[index_]->pins;
             pool_->ready_.notify_all();
         }
+
         blocked_worker(const blocked_worker&) = delete;
     };
-
 
     template<class Left, class Right>
     void fork_join(Left&& left, Right&& right) {
@@ -726,6 +754,80 @@ public:
 inline std::size_t default_grain = 4096;
 inline std::size_t default_window = 64;
 
+template<class Work>
+void for_ranges(executor* pool, std::size_t first, std::size_t last,
+                std::size_t grain, const Work& work, bool force_split = false) {
+    if (pool && !force_split) {
+        while (last - first > grain && !pool->has_idle_worker()) {
+            work(first, first + grain);
+            first += grain;
+            executor::heartbeat();
+        }
+    }
+    if (!pool || last - first <= grain) {
+        work(first, last);
+        if (pool) executor::heartbeat();
+        return;
+    }
+    const auto middle = first + (last - first) / 2;
+    pool->fork_join(
+        [&] { for_ranges(pool, first, middle, grain, work); },
+        [&] { for_ranges(pool, middle, last, grain, work); });
+}
+
+template<class T, class Work>
+T sum_workers(executor& pool, std::size_t first, std::size_t last, const Work& work) {
+    if (last - first == 1) return work(first);
+    const auto middle = first + (last - first) / 2;
+    T left{};
+    T right{};
+    pool.fork_join(
+        [&] { left = sum_workers<T>(pool, first, middle, work); },
+        [&] { right = sum_workers<T>(pool, middle, last, work); });
+    return std::move(left) + std::move(right);
+}
+
+template<class T, class Work>
+T sum_ranges(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
+    if (!pool) return work(std::size_t(0), n);
+    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
+    std::atomic<std::size_t> next{0};
+    return sum_workers<T>(*pool, 0, workers, [&](std::size_t) {
+        T result{};
+        for (;;) {
+            const auto tile = next.fetch_add(1, std::memory_order_relaxed);
+            if (tile > (n - 1) / grain) break;
+            const auto first = tile * grain;
+            result = std::move(result) + work(first, first + std::min(grain, n - first));
+            executor::heartbeat();
+        }
+        return result;
+    });
+}
+
+template<class T, class Work>
+T sum_contiguous(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
+    if (!pool) return work(std::size_t(0), n);
+    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
+    const auto width = n / workers;
+    const auto remainder = n % workers;
+    return sum_workers<T>(*pool, 0, workers, [&](std::size_t index) {
+        const auto first = index * width + std::min(index, remainder);
+        auto result = work(first, first + width + (index < remainder));
+        executor::heartbeat();
+        return result;
+    });
+}
+
+inline std::size_t grain_size() noexcept { return default_grain; }
+
+inline executor* pool_for(std::size_t n, std::size_t grain) {
+    if (n <= grain) return nullptr;
+    auto& pool = executor::get();
+    return pool.size() > 1 ? &pool : nullptr;
+}
+
+
 } // namespace detail
 
 // Select settings before first use. The first executor initialization fixes
@@ -773,6 +875,10 @@ inline clock::time_point deadline_after(clock::duration delay) noexcept {
     if (delay <= clock::duration::zero()) return now;
     if (delay >= clock::time_point::max() - now) return clock::time_point::max();
     return now + delay;
+}
+
+inline bool deadline_elapsed(clock::time_point deadline) noexcept {
+    return deadline != clock::time_point::max() && clock::now() >= deadline;
 }
 
 struct frame_allocation {
@@ -904,7 +1010,12 @@ public:
 };
 
 // A submitted continuation owns its own frame until it returns.
-struct detached {
+class detached {
+    std::coroutine_handle<> handle_;
+
+    explicit detached(std::coroutine_handle<> handle) noexcept : handle_(handle) {}
+
+public:
     struct promise_type : frame_allocation {
         detached get_return_object() noexcept {
             return detached{std::coroutine_handle<promise_type>::from_promise(*this)};
@@ -914,9 +1025,17 @@ struct detached {
         void return_void() const noexcept {}
         [[noreturn]] void unhandled_exception() const noexcept { std::terminate(); }
     };
-    std::coroutine_handle<> handle;
+    detached(detached&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+    detached(const detached&) = delete;
+    ~detached() { if (handle_) handle_.destroy(); }
 
-    void submit() { executor::get().post(handle); }
+    template<class Publish>
+    void submit_to(Publish&& publish) {
+        std::invoke(std::forward<Publish>(publish), handle_);
+        handle_ = {};
+    }
+
+    void submit() { submit_to([](auto handle) { executor::get().post(handle); }); }
 };
 
 } // namespace detail
@@ -969,13 +1088,16 @@ public:
 };
 
 struct detail::flow_start {
-    static std::coroutine_handle<> attach(flow<>&& task, flow_terminal& terminal) noexcept {
-        auto handle = std::exchange(task.handle_, {});
+    static void submit(flow<>& task, flow_terminal& terminal, clock::time_point deadline,
+                       std::optional<unsigned> worker) {
+        auto handle = task.handle_;
         handle.promise().terminal = &terminal;
-        if (task.budget_ != clock::duration::max()) {
-            handle.promise().deadline = deadline_after(task.budget_);
-        }
-        return handle;
+        if (task.budget_ != clock::duration::max()) deadline = std::min(deadline, deadline_after(task.budget_));
+        handle.promise().deadline = deadline;
+        auto& pool = executor::get();
+        if (worker) pool.post_on(*worker, handle);
+        else pool.post(handle);
+        task.handle_ = {};
     }
 };
 
@@ -1043,50 +1165,105 @@ auto as_flow(Fn fn) -> flow<std::invoke_result_t<Fn&>> {
     }
 }
 
+// Hold one arrival during publication so a rejected submission can be
+// reported after the accepted tasks finish. The group owns the first error.
+class completion_group {
+    std::atomic<std::size_t> remaining_;
+    std::coroutine_handle<> parent_;
+    std::mutex failures_;
+    std::optional<error> failure_;
+
+public:
+    explicit completion_group(std::size_t count) noexcept : remaining_(count + 1) {}
+    void bind(std::coroutine_handle<> parent) noexcept { parent_ = parent; }
+
+    void record(error cause) noexcept {
+        std::lock_guard lock(failures_);
+        if (!failure_) failure_ = cause;
+    }
+
+    std::optional<error> failure() const noexcept { return failure_; }
+
+    std::coroutine_handle<> arrive(std::size_t count = 1) noexcept {
+        if (remaining_.fetch_sub(count, std::memory_order_acq_rel) == count) return parent_;
+        return std::noop_coroutine();
+    }
+};
+
+class group_admission {
+    completion_group& group_;
+    std::size_t unsent_;
+
+public:
+    group_admission(completion_group& group, std::coroutine_handle<> parent, std::size_t size) noexcept
+        : group_(group), unsent_(size) { group_.bind(parent); }
+
+    template<class Submit>
+    bool send(Submit&& submit) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+#endif
+            std::invoke(std::forward<Submit>(submit));
+            --unsent_;
+            return true;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        } catch (...) {
+            group_.record(error{fault_kind::resource_exhausted});
+            return false;
+        }
+#endif
+    }
+
+    // Call once all unsubmitted descriptors have been destroyed.
+    std::coroutine_handle<> finish() noexcept { return group_.arrive(1 + unsent_); }
+};
+
 template<class... T>
-struct join_state {
+struct join_state : completion_group {
     std::tuple<std::optional<result<T>>...> outputs;
-    std::atomic<std::size_t> remaining{sizeof...(T)};
+    join_state() noexcept : completion_group(sizeof...(T)) {}
 };
 
 template<std::size_t I, class T, class State>
-detached join_child(flow<T> task, State* state, std::coroutine_handle<> parent,
-                    clock::time_point deadline) {
+detached join_child(flow<T> task, State* state, clock::time_point deadline) {
     {
         auto observer = attempt(std::move(task));
         observer.inherit_deadline(deadline);
         std::get<I>(state->outputs).emplace(co_await observer);
     }
-    if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        executor::get().post(parent);
-    }
+    const auto parent = state->arrive();
+    if (parent != std::noop_coroutine()) parent.resume();
 }
 
 template<class... T>
 struct join_await {
     std::tuple<flow<T>...>& tasks;
-    join_state<T...>* state;
+    join_state<T...>& state;
 
     bool await_ready() const noexcept { return sizeof...(T) == 0; }
+
     template<class Parent>
-    void await_suspend(std::coroutine_handle<Parent> parent) {
-        // Parent may resume after the last submit. No frame access follows it.
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<Parent> parent) {
+        group_admission admission(state, parent, sizeof...(T));
         const auto deadline = parent.promise().deadline;
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            auto children = std::tuple{join_child<I>(
-                std::move(std::get<I>(tasks)), state, parent, deadline)...};
-            std::apply([](auto... child) { (child.submit(), ...); }, children);
+            auto children = std::tuple{join_child<I>(std::move(std::get<I>(tasks)), &state, deadline)...};
+            std::apply([&](auto&... child) {
+                (void)(admission.send([&] { child.submit(); }) && ...);
+            }, children);
         }(std::index_sequence_for<T...>{});
+        return admission.finish();
     }
+
     void await_resume() const noexcept {}
 };
 
 template<class... T>
 flow<std::tuple<result<T>...>> join(std::tuple<flow<T>...> tasks) {
     join_state<T...> state;
-    // Keep ownership in the named coroutine parameter. GCC 12 can
-    // destroy a moved aggregate awaiter twice when it owns the tuple.
-    co_await join_await<T...>{tasks, &state};
+    // GCC 12 can destroy a moved aggregate awaiter twice when it owns the tuple.
+    co_await join_await<T...>{tasks, state};
+    if (auto failure = state.failure()) co_await failure_await{*failure};
     co_return std::apply([](auto&... entry) { return std::tuple{std::move(*entry)...}; }, state.outputs);
 }
 
@@ -1399,8 +1576,8 @@ public:
         const auto tail = acquire(cq_tail_);
         while (head != tail) {
             const auto completion = cqes_[head & *cq_mask_];
-            if (!done(completion.user_data, completion.res)) break;
             ++head;
+            done(completion.user_data, completion.res);
         }
         publish(cq_head_, head);
     }
@@ -1509,6 +1686,22 @@ struct io_request {
         : kind(kind), fd(fd), buffer(buffer), size(size) {}
 };
 
+#if !defined(_WIN32)
+inline ssize_t socket_transfer(const io_request& request, int fd) noexcept {
+    ssize_t count;
+    do {
+        count = request.kind == io_kind::read
+            ? ::recv(fd, request.buffer, request.size, MSG_DONTWAIT)
+            : ::send(fd, request.buffer, request.size, MSG_DONTWAIT
+#if defined(MSG_NOSIGNAL)
+                       | MSG_NOSIGNAL
+#endif
+            );
+    } while (count < 0 && errno == EINTR);
+    return count < 0 ? -errno : count;
+}
+#endif
+
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
 // An exact socket exchange holds one request through all its short transfers
 // and changes direction only after the first buffer is complete.
@@ -1531,18 +1724,13 @@ inline std::optional<result<std::size_t>> advance_exchange(io_request& request, 
 
 inline std::optional<result<std::size_t>> try_exchange(io_request& request) {
     for (;;) {
-        ssize_t count;
-        if (request.kind == io_kind::read) {
-            count = ::recv(request.fd, request.buffer, request.size, MSG_DONTWAIT);
-        } else {
-            count = ::send(request.fd, request.buffer, request.size, MSG_DONTWAIT | MSG_NOSIGNAL);
-        }
+        if (deadline_elapsed(request.deadline)) return error{fault_kind::timed_out};
+        const auto count = socket_transfer(request, request.fd);
         if (count >= 0) {
             if (auto value = advance_exchange(request, static_cast<std::size_t>(count))) return value;
             continue;
         }
-        const auto status = errno;
-        if (status == EINTR) continue;
+        const auto status = static_cast<int>(-count);
         if (status != EAGAIN && status != EWOULDBLOCK) return error{fault_kind::io_error, status};
         request.socket_would_block = true;
         return std::nullopt;
@@ -1576,7 +1764,7 @@ class reactor {
     std::atomic<bool> restages_pending_{false};
     io_request* restages_ = nullptr;
 #endif
-    int port_ = ::epoll_create1(EPOLL_CLOEXEC);
+    int port_ = -1;
     int event_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 #elif defined(__APPLE__)
     int port_ = ::kqueue();
@@ -1586,7 +1774,7 @@ class reactor {
     void ready(std::coroutine_handle<> handle) {
         auto& pool = executor::get();
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) {
+        if (uses_uring()) {
             pool.post_on(*executor::current_worker(), handle);
             return;
         }
@@ -1662,7 +1850,7 @@ class reactor {
     }
 
     void admit(io_request& request) {
-        if (request.deadline != clock::time_point::max() && request.deadline <= clock::now()) {
+        if (deadline_elapsed(request.deadline)) {
             finish(request, error{fault_kind::timed_out});
             return;
         }
@@ -1670,7 +1858,7 @@ class reactor {
             request.alarm = deadlines_.emplace(request.deadline, &request);
         }
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available() && request.deadline == clock::time_point::max()) {
+        if (uses_uring() && request.deadline == clock::time_point::max()) {
             // No cancel operation can outlive a request without a deadline.
             // Its CQE can refer directly to the suspended frame.
             request.id = reinterpret_cast<std::uintptr_t>(&request);
@@ -1714,7 +1902,7 @@ class reactor {
             if (request->failure_target) {
                 // The error can destroy arbitrary protocol locals. Resume
                 // after leaving the reactor's critical section.
-                ready(reject_timer(request->failure_target).handle);
+                reject_timer(request->failure_target).submit_to([&](auto handle) { ready(handle); });
             } else {
                 ready(request->handle);
             }
@@ -1789,28 +1977,23 @@ class reactor {
         else retire(*request, error{fault_kind::io_error, static_cast<int>(GetLastError())});
     }
 #else
+    static ssize_t file_transfer(const io_request& request, int fd) noexcept {
+        ssize_t count;
+        do {
+            count = request.kind == io_kind::read
+                ? ::read(fd, request.buffer, request.size)
+                : ::write(fd, request.buffer, request.size);
+        } while (count < 0 && errno == EINTR);
+        return count < 0 ? -errno : count;
+    }
+
     void readiness(io_request& request) {
         const auto fd = request.watched == -1 ? request.fd : request.watched;
-        ssize_t transferred;
-        do {
-            if (request.socket) {
-                transferred = request.kind == io_kind::read
-                    ? ::recv(fd, request.buffer, request.size, MSG_DONTWAIT)
-                    : ::send(fd, request.buffer, request.size, MSG_DONTWAIT
-#if defined(MSG_NOSIGNAL)
-                             | MSG_NOSIGNAL
-#endif
-                    );
-            } else {
-                transferred = request.kind == io_kind::read
-                    ? ::read(fd, request.buffer, request.size)
-                    : ::write(fd, request.buffer, request.size);
-            }
-        } while (transferred < 0 && errno == EINTR);
+        auto transferred = request.socket ? socket_transfer(request, fd) : file_transfer(request, fd);
         if (transferred >= 0) {
             retire(request, static_cast<std::size_t>(transferred));
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            retire(request, error{fault_kind::io_error, errno});
+        } else if (transferred != -EAGAIN && transferred != -EWOULDBLOCK) {
+            retire(request, error{fault_kind::io_error, static_cast<int>(-transferred)});
         } else if (request.watched == -1) {
             watch(request);
         }
@@ -1866,7 +2049,6 @@ class reactor {
                 auto* request = id & 1u ? active_.at(id) : reinterpret_cast<io_request*>(id);
                 complete_transfer(*request, output);
             }
-            return true;
         });
     }
 
@@ -1894,12 +2076,13 @@ class reactor {
     }
 
     void interrupt() noexcept {
-        if (sleeping_.exchange(false, std::memory_order_seq_cst)) wake();
+        if (sleeping_.load(std::memory_order_seq_cst) &&
+            sleeping_.exchange(false, std::memory_order_seq_cst)) wake();
     }
 
     bool poll_ring(unsigned index, bool block, const std::atomic<std::uint64_t>& epoch,
                    std::uint64_t observed) {
-        if (!ring_.available()) return false;
+        if (!uses_uring()) return false;
         if (!block && !ring_.ready() && !ring_.kernel_work() &&
             !inbox_.load(std::memory_order_relaxed) && !timer_inbox_.load(std::memory_order_relaxed) &&
             !timers_pending_.load(std::memory_order_relaxed) &&
@@ -1912,7 +2095,9 @@ class reactor {
         if (ring_.ready()) drain_ring();
         while (auto* request = restages_) {
             restages_ = request->next;
-            if (request->expired) retire(*request, error{fault_kind::timed_out});
+            if (request->expired || deadline_elapsed(request->deadline)) {
+                retire(*request, error{fault_kind::timed_out});
+            }
             else begin(*request);
         }
         restages_pending_.store(false, std::memory_order_relaxed);
@@ -1951,7 +2136,7 @@ class reactor {
             request.socket = ::getsockopt(request.fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0;
         }
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) {
+        if (uses_uring()) {
             auto& sqe = acquire_sqe();
             if (request.socket) {
                 sqe.opcode = request.kind == io_kind::read ? IORING_OP_RECV : IORING_OP_SEND;
@@ -1988,7 +2173,7 @@ class reactor {
 
     void cancel(io_request& request) {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) {
+        if (uses_uring()) {
             if (!request.kernel_pending) return;
             // Acquiring an SQE may drain the original CQE. Capture the ID
             // first and never touch the request after acquiring the SQE.
@@ -2037,7 +2222,9 @@ public:
 #if defined(_WIN32)
         if (!port_) return;
 #elif defined(__linux__)
-        if (port_ == -1 || event_ == -1) return;
+        if (event_ == -1 || uses_uring()) return;
+        port_ = ::epoll_create1(EPOLL_CLOEXEC);
+        if (port_ == -1) return;
         epoll_event event{};
         event.events = EPOLLIN;
         event.data.u64 = wake_id;
@@ -2047,9 +2234,6 @@ public:
         struct kevent change;
         EV_SET(&change, wake_id, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
         if (::kevent(port_, &change, 1, nullptr, 0, nullptr) < 0) return;
-#endif
-#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) return;
 #endif
         thread_ = std::jthread([this] { loop(); });
     }
@@ -2075,9 +2259,9 @@ public:
     static reactor& instance(native_handle fd = 0);
     static reactor& for_request(native_handle fd);
     
-    [[nodiscard]] bool batches_sockets() const noexcept {
+    [[nodiscard]] bool uses_uring() const noexcept {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        return ring_.available();
+        return event_ >= 0 && ring_.available();
 #else
         return false;
 #endif
@@ -2090,7 +2274,7 @@ public:
         return "kqueue";
 #elif defined(__linux__)
 #if !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (instance().ring_.available()) return "io_uring";
+        if (instance().uses_uring()) return "io_uring";
 #endif
         return "epoll";
 #endif
@@ -2098,7 +2282,7 @@ public:
 
     template<class Request>
     bool publish(std::atomic<Request*>& inbox, Request& request) {
-        const auto integrated = batches_sockets();
+        const auto integrated = uses_uring();
         if (!integrated && !thread_.joinable()) return false;
         auto* head = inbox.load(std::memory_order_relaxed);
         do {
@@ -2107,7 +2291,7 @@ public:
                                               std::memory_order_relaxed));
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
         if (integrated) {
-            if (sleeping_.load(std::memory_order_seq_cst)) interrupt();
+            interrupt();
             return true;
         }
 #endif
@@ -2174,7 +2358,7 @@ inline reactor& reactor::for_request(native_handle fd) {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
     if (auto index = executor::current_worker()) {
         auto& port = *service_bank::get().ports[*index];
-        if (port.ring_.available()) return port;
+        if (port.uses_uring()) return port;
     }
 #endif
     return instance(fd);
@@ -2208,22 +2392,16 @@ struct transfer {
 
 #if defined(__linux__)
     bool socket_ready() noexcept {
-        if (request.deadline != detail::clock::time_point::max() &&
-            request.deadline <= detail::clock::now()) {
+        if (detail::deadline_elapsed(request.deadline)) {
             request.value = error{fault_kind::timed_out};
             return true;
         }
-        ssize_t transferred;
-        do {
-            transferred = request.kind == detail::io_kind::read
-                ? ::recv(request.fd, request.buffer, request.size, MSG_DONTWAIT)
-                : ::send(request.fd, request.buffer, request.size, MSG_DONTWAIT | MSG_NOSIGNAL);
-        } while (transferred < 0 && errno == EINTR);
+        const auto transferred = detail::socket_transfer(request, request.fd);
         if (transferred >= 0) {
             request.value = static_cast<std::size_t>(transferred);
             return true;
         }
-        const auto code = errno;
+        const auto code = static_cast<int>(-transferred);
         if (code == ENOTSOCK) return false;
         request.socket = true;
         if (code == EAGAIN || code == EWOULDBLOCK) {
@@ -2247,7 +2425,7 @@ struct transfer {
         // syscall never transfers buffer ownership to the kernel.
         if (request.socket) {
             auto& port = detail::reactor::for_request(request.fd);
-            if (port.batches_sockets()) return port.enqueue(request);
+            if (port.uses_uring()) return port.enqueue(request);
         }
         if (socket_ready()) return false;
 #endif
@@ -2298,16 +2476,11 @@ struct exchange_await {
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
         auto& reactor = detail::reactor::for_request(request.fd);
-        if (request.size && following.size && reactor.batches_sockets()) {
+        if (request.size && following.size && reactor.uses_uring()) {
             request.handle = handle;
             request.deadline = handle.promise().deadline;
             request.socket = true;
             request.following = &following;
-            if (request.deadline != detail::clock::time_point::max() &&
-                request.deadline <= detail::clock::now()) {
-                request.value = error{fault_kind::timed_out};
-                return handle;
-            }
             if (auto outcome = detail::try_exchange(request)) {
                 request.value = *outcome;
                 return handle;
@@ -2761,7 +2934,9 @@ bool register_kernel(const char* name) {
         auto& wire = *static_cast<layout*>(memory);
         auto progress = std::atomic_ref(wire.completed);
         const auto first = progress.load(std::memory_order_acquire);
-        for (auto i = first; i < wire.end; ++i) {
+        const auto limit = wire.end;
+        if (first > limit || limit > layout::capacity) std::terminate();
+        for (auto i = first; i < limit; ++i) {
             auto& slot = wire.work[i];
             auto input = std::bit_cast<typename layout::input>(slot.in);
             if constexpr (std::is_void_v<typename layout::output>) {
@@ -2850,15 +3025,30 @@ public:
     }
 
     bool exchange(char command) noexcept {
-        char reply = 0;
 #if defined(_WIN32)
-        return byte_write(input_, command) && byte_read(output_, reply) && reply == 'd';
+        return byte_write(input_, command) && receive('d');
 #else
-        return byte_write(socket_, command) && byte_read(socket_, reply) && reply == 'd';
+        return byte_write(socket_, command) && receive('d');
 #endif
     }
 
     bool spawn(std::string_view name, const shm_name& region) {
+        if (launch(name, region) && receive('r')) return true;
+        reset();
+        return false;
+    }
+
+private:
+    bool receive(char marker) noexcept {
+        char reply = 0;
+#if defined(_WIN32)
+        return byte_read(output_, reply) && reply == marker;
+#else
+        return byte_read(socket_, reply) && reply == marker;
+#endif
+    }
+
+    bool launch(std::string_view name, const shm_name& region) {
 #if defined(_WIN32)
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE child_input = nullptr;
@@ -2991,51 +3181,64 @@ public:
         return pool;
     }
 
-    std::size_t size() const noexcept { return lanes_.size(); }
-
     result<Out> run(std::size_t index, const In& input) {
-        auto& lane = *lanes_[index % size()];
+        auto& lane = *lanes_[index % lanes_.size()];
         std::lock_guard lock(lane.mutex);
         result<Out> output(error{fault_kind::resource_exhausted});
-        dispatch(lane, 1, 'w', [&](std::size_t) -> const In& { return input; },
-                 [&](std::size_t, result<Out> value) { output = std::move(value); });
+        const auto bytes = std::as_bytes(std::span{&input, std::size_t{1}});
+        dispatch(lane, bytes, 'w', [&](std::size_t, result<Out> value) { output = std::move(value); });
         return output;
     }
 
     template<class Input, class Emit>
-    void run_batch(std::size_t index, std::size_t count, Input input, Emit emit) {
-        auto& lane = *lanes_[index];
-        std::lock_guard lock(lane.mutex);
-        struct release_mappings {
-            worker_process& process;
-            ~release_mappings() {
-                if (process.running() && !process.exchange('u')) process.reset();
-            }
-        } cleanup{lane.process};
-
-        const auto stride = size();
-        while (index < count) {
-            const auto length = std::min(layout::capacity, 1 + (count - 1 - index) / stride);
-            dispatch(lane, length, 'b',
-                     [&](std::size_t offset) -> decltype(auto) { return input(index + offset * stride); },
-                     [&](std::size_t offset, result<Out> value) { emit(index + offset * stride, std::move(value)); });
-            index += length * stride;
-        }
+    void collect(std::size_t count, Input input, Emit emit) {
+        const auto active = std::min(count, lanes_.size());
+        for_ranges(pool_for(active, 1), 0, active, 1, [&](auto first, auto last) {
+            for (auto index = first; index < last; ++index) collect_lane(index, count, input, emit);
+        }, true);
     }
 
 private:
     template<class Input, class Emit>
-    void dispatch(lane& lane, std::size_t length, char command, Input input, Emit emit) {
+    void collect_lane(std::size_t index, std::size_t count, const Input& input, const Emit& emit) {
+        auto& lane = *lanes_[index];
+        const auto stride = lanes_.size();
+        const auto capacity = std::min(layout::capacity, 1 + (count - 1 - index) / stride);
+        std::vector<std::byte> inputs(capacity * sizeof(In));
+        std::vector<std::optional<result<Out>>> outputs(capacity);
+        while (index < count) {
+            const auto length = std::min(layout::capacity, 1 + (count - 1 - index) / stride);
+            for (std::size_t i = 0; i < length; ++i) {
+                // Range dereference may execute user code and reenter this pool.
+                const In& value = input(index + i * stride);
+                std::memcpy(inputs.data() + i * sizeof(In), &value, sizeof(In));
+            }
+            {
+                std::lock_guard lock(lane.mutex);
+                dispatch(lane, std::span(inputs).first(length * sizeof(In)), 'b',
+                         [&](std::size_t i, result<Out> value) { outputs[i].emplace(std::move(value)); });
+                if (lane.process.running() && !lane.process.exchange('u')) lane.process.reset();
+            }
+            for (std::size_t i = 0; i < length; ++i) {
+                emit(index + i * stride, std::move(*outputs[i]));
+                outputs[i].reset();
+            }
+            index += length * stride;
+        }
+    }
+
+    template<class Emit>
+    void dispatch(lane& lane, std::span<const std::byte> input, char command, Emit emit) {
+        const auto length = static_cast<std::uint32_t>(input.size() / sizeof(In));
         if (!name_ || (!lane.region.data() && !lane.region.create(sizeof(layout)))) {
             for (std::size_t i = 0; i < length; ++i) emit(i, error{fault_kind::resource_exhausted});
             return;
         }
         auto& wire = *static_cast<layout*>(lane.region.data());
         for (std::size_t i = 0; i < length; ++i) {
-            const In& value = input(i);
-            std::memcpy(wire.work[i].in.data(), &value, sizeof(In));
+            std::memcpy(wire.work[i].in.data(), input.data() + i * sizeof(In), sizeof(In));
         }
-        wire.end = static_cast<std::uint32_t>(length);
+        wire.end = length;
         auto progress = std::atomic_ref(wire.completed);
         std::uint32_t next = 0;
         while (next < length) {
@@ -3046,13 +3249,17 @@ private:
             progress.store(next, std::memory_order_release);
             const bool acknowledged = lane.process.exchange(command);
             if (!acknowledged) lane.process.reset();
-            const auto completed = std::clamp(progress.load(std::memory_order_acquire), next, wire.end);
+            const auto completed = progress.load(std::memory_order_acquire);
+            if (completed < next || completed > length || (acknowledged && completed != length)) {
+                lane.process.reset();
+                for (; next < length; ++next) emit(next, error{fault_kind::worker_crashed});
+                return;
+            }
             for (; next < completed; ++next) {
                 if constexpr (std::is_void_v<Out>) emit(next, result<Out>{});
                 else emit(next, result<Out>::success(std::bit_cast<Out>(wire.work[next].out)));
             }
             if (next < length) {
-                if (acknowledged) lane.process.reset();
                 emit(next++, error{fault_kind::worker_crashed});
             }
             if (!lane.process.running()) (void)lane.process.spawn(name_, lane.region.name);
@@ -3089,7 +3296,7 @@ private:
     for (const auto& entry : detail::kernels()) {
         if (std::string_view(argv[2]) != entry.name) continue;
         detail::shared_region region;
-        if (!region.open(name, entry.size)) return 127;
+        if (!region.open(name, entry.size) || !detail::byte_write(out, 'r')) return 127;
         char command;
         while (detail::byte_read(in, command)) {
             if (command == 'b' || command == 'w') entry.invoke(region.data());
@@ -3299,86 +3506,9 @@ auto hold_item(T&& value) {
     return pipe_item<T>{std::forward<T>(value)};
 }
 
-template<class Work>
-void for_ranges(executor* pool, std::size_t first, std::size_t last,
-                std::size_t grain, const Work& work, bool force_split = false) {
-    if (pool && !force_split) {
-        while (last - first > grain && !pool->has_idle_worker()) {
-            work(first, first + grain);
-            first += grain;
-            executor::heartbeat();
-        }
-    }
-    if (!pool || last - first <= grain) {
-        work(first, last);
-        if (pool) executor::heartbeat();
-        return;
-    }
-    const auto middle = first + (last - first) / 2;
-    pool->fork_join(
-        [&] { for_ranges(pool, first, middle, grain, work); },
-        [&] { for_ranges(pool, middle, last, grain, work); });
-}
-
-template<class T, class Work>
-T sum_workers(executor& pool, std::size_t first, std::size_t last, const Work& work) {
-    if (last - first == 1) return work(first);
-    const auto middle = first + (last - first) / 2;
-    T left{};
-    T right{};
-    pool.fork_join(
-        [&] { left = sum_workers<T>(pool, first, middle, work); },
-        [&] { right = sum_workers<T>(pool, middle, last, work); });
-    return std::move(left) + std::move(right);
-}
-
-template<class T, class Work>
-T sum_ranges(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
-    if (!pool) return work(std::size_t(0), n);
-    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
-    std::atomic<std::size_t> next{0};
-    return sum_workers<T>(*pool, 0, workers, [&](std::size_t) {
-        T result{};
-        for (;;) {
-            const auto tile = next.fetch_add(1, std::memory_order_relaxed);
-            if (tile > (n - 1) / grain) break;
-            const auto first = tile * grain;
-            result = std::move(result) + work(first, first + std::min(grain, n - first));
-            executor::heartbeat();
-        }
-        return result;
-    });
-}
-
-template<class T, class Work>
-T sum_contiguous(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
-    if (!pool) return work(std::size_t(0), n);
-    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
-    const auto width = n / workers;
-    const auto remainder = n % workers;
-    return sum_workers<T>(*pool, 0, workers, [&](std::size_t index) {
-        const auto first = index * width + std::min(index, remainder);
-        auto result = work(first, first + width + (index < remainder));
-        executor::heartbeat();
-        return result;
-    });
-}
-
-inline std::size_t grain_size() noexcept { return default_grain; }
-
-inline executor* pool_for(std::size_t n, std::size_t grain) {
-    if (n <= grain) return nullptr;
-    auto& pool = executor::get();
-    return pool.size() > 1 ? &pool : nullptr;
-}
-
-struct lane_completion : flow_terminal {
-    std::atomic<std::size_t> remaining;
-    std::coroutine_handle<> parent;
-    std::mutex mutex;
-    std::optional<error> failure;
-
-    explicit lane_completion(std::size_t count) noexcept : flow_terminal{&complete}, remaining(count) {}
+struct lane_completion : flow_terminal, completion_group {
+    explicit lane_completion(std::size_t count) noexcept
+        : flow_terminal{&complete}, completion_group(count) {}
 
     static std::coroutine_handle<> complete(flow_terminal& terminal, flow_state& state) noexcept {
         auto& group = static_cast<lane_completion&>(terminal);
@@ -3386,12 +3516,8 @@ struct lane_completion : flow_terminal {
         auto root = std::coroutine_handle<flow_promise<void>>::from_promise(
             static_cast<flow_promise<void>&>(state));
         root.destroy();
-        if (error) {
-            std::lock_guard lock(group.mutex);
-            if (!group.failure) group.failure = *error;
-        }
-        if (group.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) return group.parent;
-        return std::noop_coroutine();
+        if (error) group.record(*error);
+        return group.arrive();
     }
 };
 
@@ -3404,21 +3530,23 @@ struct start_lanes {
 
     bool await_ready() const noexcept { return count == 0; }
 
-    void await_suspend(std::coroutine_handle<> parent) {
-        const auto group = affinity_group;
-        auto& sink = completion;
-        auto& pool = executor::get();
-        // Allocate before handing any frame to workers. A failed allocation
-        // leaves all already-created tasks owned here.
-        std::vector<flow<>> tasks;
-        tasks.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) tasks.push_back(fn(i));
-        sink.parent = parent;
-        for (std::size_t i = 0; i < tasks.size(); ++i) {
-            const auto handle = flow_start::attach(std::move(tasks[i]), sink);
-            if (group) pool.post_on(static_cast<unsigned>((i / group) % pool.size()), handle);
-            else pool.post(handle);
+    template<class Parent>
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<Parent> parent) {
+        group_admission admission(completion, parent, count);
+        const auto deadline = parent.promise().deadline;
+        {
+            // Prepare the descriptors before any worker can claim them.
+            std::vector<flow<>> tasks;
+            tasks.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) tasks.push_back(fn(i));
+            const auto workers = executor::get().size();
+            for (std::size_t i = 0; i < tasks.size(); ++i) {
+                const std::optional<unsigned> worker = affinity_group ?
+                    std::optional(static_cast<unsigned>((i / affinity_group) % workers)) : std::nullopt;
+                if (!admission.send([&] { flow_start::submit(tasks[i], completion, deadline, worker); })) break;
+            }
         }
+        return admission.finish();
     }
 
     void await_resume() const noexcept {}
@@ -3428,7 +3556,7 @@ template<class Fn>
 flow<> lanes(Fn& fn, std::size_t count, std::size_t affinity_group = 0) {
     lane_completion completion(count);
     co_await start_lanes<Fn>{fn, count, completion, affinity_group};
-    if (completion.failure) co_await fail(*completion.failure);
+    if (auto failure = completion.failure()) co_await fail(*failure);
 }
 
 template<class R>
@@ -3527,13 +3655,15 @@ class pipe_chain {
             const auto count = size();
             const auto grain = detail::grain_size();
             auto* pool = detail::pool_for(count, grain);
-            return detail::sum_ranges<Acc>(pool, count, grain, [&](auto first, auto last) {
+            const auto work = [&](auto first, auto last) {
                 Acc part{};
                 scan_indexed(first, last, [&](auto&& value) {
                     std::invoke(modify, part, std::forward<decltype(value)>(value));
                 });
                 return part;
-            });
+            };
+            if constexpr (std::is_arithmetic_v<Acc>) return detail::sum_ranges<Acc>(pool, count, grain, work);
+            else return detail::sum_contiguous<Acc>(pool, count, grain, work);
         } else {
             scan([&](auto&& value) {
                 std::invoke(modify, initial, std::forward<decltype(value)>(value));
@@ -3633,7 +3763,12 @@ class pipe_chain {
                     auto outcome = co_await attempt(io::read(*fd, buffer.writable()).timeout(wait));
                     if (outcome) {
                         buffer.truncate(outcome.value());
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+                        try { apply<read_index + 1, end>(std::move(buffer), forward, i); }
+                        catch (...) { failure_for_item = error{fault_kind::exception}; }
+#else
                         apply<read_index + 1, end>(std::move(buffer), forward, i);
+#endif
                     } else {
                         failure_for_item = outcome.error();
                     }
@@ -3773,12 +3908,17 @@ public:
         return total(std::size_t{}, [](auto& part, auto&&) { ++part; });
     }
 
+    // Asynchronous ordered terminals retain emitted values beyond the source
+    // buffer's lifetime. Their outputs must own data read from the packet.
     template<class Acc, class Fn>
     [[nodiscard]] auto reduce(Acc initial, Fn fn) {
         auto fold = [&](auto&& value) {
             initial = std::invoke(fn, std::move(initial), std::forward<decltype(value)>(value));
         };
         if constexpr (suspends) {
+            static_assert(!reads || !(std::is_reference_v<output> || std::is_pointer_v<element> ||
+                                       std::ranges::view<element>),
+                          "ordered async terminals require owning packet projections");
             const auto n = size();
             const auto width = std::min(n, detail::default_window);
             auto entries = std::make_unique<std::optional<element>[]>(width);
@@ -3815,19 +3955,12 @@ public:
             output.resize(n, error{fault_kind::resource_exhausted});
             if (n == 0) return output;
             using stage = std::tuple_element_t<0, std::tuple<Stages...>>;
-            auto& processes = detail::isolated_pool<stage::kernel>::instance();
-            const auto active = std::min(n, processes.size());
-            const auto grain = std::size_t(1);
             auto start = std::ranges::begin(range_);
-            detail::for_ranges(detail::pool_for(active, grain), 0, active, grain, [&](auto first, auto last) {
-                for (auto lane = first; lane < last; ++lane) {
-                    processes.run_batch(lane, n,
-                        [&](std::size_t i) -> decltype(auto) {
-                            return start[static_cast<std::ranges::range_difference_t<R>>(i)];
-                        },
-                        [&](std::size_t i, element value) { output[i] = std::move(value); });
-                }
-            }, true);
+            detail::isolated_pool<stage::kernel>::instance().collect(n,
+                [&](std::size_t i) -> decltype(auto) {
+                    return start[static_cast<std::ranges::range_difference_t<R>>(i)];
+                },
+                [&](std::size_t i, element value) { output[i] = std::move(value); });
             return output;
         } else {
             if constexpr (std::ranges::sized_range<R>) output.reserve(std::ranges::size(range_));
