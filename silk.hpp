@@ -3552,9 +3552,15 @@ struct start_lanes {
             for (std::size_t i = 0; i < count; ++i) tasks.push_back(fn(i));
             const auto workers = executor::get().size();
             for (std::size_t i = 0; i < tasks.size(); ++i) {
-                const std::optional<unsigned> worker = affinity_group ?
-                    std::optional(static_cast<unsigned>((i / affinity_group) % workers)) : std::nullopt;
-                if (!admission.send([&] { flow_start::submit(tasks[i], completion, deadline, worker); })) break;
+                const auto submit = [&] {
+                    if (affinity_group) {
+                        const auto worker = static_cast<unsigned>((i / affinity_group) % workers);
+                        flow_start::submit(tasks[i], completion, deadline, worker);
+                    } else {
+                        flow_start::submit(tasks[i], completion, deadline, std::nullopt);
+                    }
+                };
+                if (!admission.send(submit)) break;
             }
         }
         return admission.finish();
