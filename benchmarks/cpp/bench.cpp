@@ -232,26 +232,27 @@ static silk::flow<> silk_endpoint(io_work* work, std::size_t task) {
     auto& link = work->connections[task / 2];
     const bool server = task % 2 != 0;
     const auto fd = link.fd[server];
+    const silk::io::socket_ref socket{fd};
     std::array<std::byte, 128> buffer{};
     const auto req = std::span(buffer).first(work->request_bytes(link));
     const auto reply = std::span(buffer).first(64);
     for (std::size_t i = 0; i < link.turns; ++i) {
         if (server) {
             if (!work->needs_compute(link)) {
-                check((co_await silk::co::read_then_write({fd}, req, reply)).has_value());
+                check((co_await silk::co::read_then_write(socket, req, reply)).has_value());
             } else {
-                (void)co_await silk::io::read_exact(fd, req);
+                (void)co_await silk::io::read_exact(socket, req);
                 const auto seed = buffer.front();
                 buffer.front() = co_await silk::co::compute(
                     [work, seed] { return work->response_marker(seed); });
-                (void)co_await silk::io::write_all(fd, reply);
+                (void)co_await silk::io::write_all(socket, reply);
             }
         } else {
             if (link.probe) co_await silk::co::sleep_for(1ms);
             buffer[0] = static_cast<std::byte>(i);
             const auto measured = work->measure(link);
             const auto started = clock_type::now();
-            check((co_await silk::co::write_then_read({fd}, req, reply)).has_value());
+            check((co_await silk::co::write_then_read(socket, req, reply)).has_value());
             work->recorded(link, i, buffer[0], started, measured);
         }
     }
@@ -607,7 +608,7 @@ int main(int argc, char** argv) {
         name == "omp-guided" ? engine::omp_guided : name == "asio" ? engine::asio :
         name == "liburing" ? engine::liburing : engine::fork_pipe;
     if (which == engine::silk) {
-        const auto grain = w == 3 ? 16u : w >= 8 ? 4u : 4096u;
+        const auto grain = w == 3 ? 1u : w == 8 ? 2u : 4096u;
         silk::configure({.num_threads = threads, .min_grain = grain});
     }
     if (w == 4 || w == 5 || w >= 9) {

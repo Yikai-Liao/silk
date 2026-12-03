@@ -120,6 +120,9 @@ def run(args):
     workloads = args.workloads or list(ROWS)
     with (directory / "host.txt").open("w") as metadata:
         print(f"Platform: {platform.platform()}\nAffinity: {affinity}\nWorkers: {threads}", file=metadata)
+        if (ROOT / ".git").exists():
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            print(f"Git revision: {revision}", file=metadata)
         for command in (["date", "-Iseconds"], ["lscpu"], ["g++", "--version"], ["rustc", "--version"],
                         ["go", "version"], ["pkg-config", "--modversion", "tbb", "liburing", "libhwy"]):
             print(shlex.join(command), file=metadata)
