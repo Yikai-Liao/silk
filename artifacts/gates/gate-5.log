@@ -1,0 +1,8 @@
+
+Gate 5
++ case "$gate" in
++ riscv64-linux-gnu-g++-12 -std=c++20 -pthread -Iinclude tests/test_all.cpp -Ibuild/hwy-bookworm -O2 -static -DSILK_FORCE_EPOLL=1 -o build/gates/05-riscv64
++ SILK_WORKER_LAUNCHER=qemu-riscv64
++ timeout -k 2s 30s qemu-riscv64 ./build/gates/05-riscv64 1
+PASS test_all backend=epoll workers=1 hwy=SCALAR
+gate 5 exit 0

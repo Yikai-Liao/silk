@@ -1,0 +1,6 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang-16 libclang-rt-16-dev g++-12 file libhwy-dev qemu-user \
+    g++-12-aarch64-linux-gnu g++-12-riscv64-linux-gnu g++-mingw-w64-x86-64-posix \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work

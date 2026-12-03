@@ -1,0 +1,6 @@
++ i686-linux-gnu-g++-12 -std=c++20 -O2 -static -pthread -DSILK_FORCE_EPOLL=1 -Iinclude -Ibuild/hwy-bookworm tests/test_all.cpp -o build/gates/extra-i686
++ SILK_WORKER_LAUNCHER=qemu-i386
++ timeout -k 2s 30s qemu-i386 ./build/gates/extra-i686 1
+qemu: uncaught target signal 11 (Segmentation fault) - core dumped
+qemu: uncaught target signal 11 (Segmentation fault) - core dumped
+PASS test_all backend=epoll workers=1 hwy=SCALAR

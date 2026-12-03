@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Run all benchmark rows on the same physical-core affinity mask."""
+
+import argparse
+import csv
+import hashlib
+import math
+import os
+from pathlib import Path
+import platform
+import resource
+import shlex
+import statistics
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+ROWS = {
+    1: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    2: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    3: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    4: ("silk", "tokio", "asio", "liburing", "go"),
+    5: ("silk", "tokio", "tokio-rayon", "asio", "liburing", "go"),
+    6: ("silk", "fork-pipe"),
+    7: ("silk", "tokio", "asio", "liburing", "go"),
+}
+BINARIES = {
+    "rayon": "rust/release/silk-bench-rust",
+    "tokio": "rust/release/silk-bench-rust",
+    "tokio-rayon": "rust/release/silk-bench-rust",
+    "go": "bench-go",
+}
+EXPECTED = {1: 4_488_100_000, 4: 200000, 5: 32768, 6: 254, 7: 50000}
+
+
+def physical_affinity():
+    available = os.sched_getaffinity(0)
+    selected = {}
+    topology = subprocess.check_output(["lscpu", "-p=CPU,CORE,SOCKET,ONLINE"], text=True)
+    for line in topology.splitlines():
+        if line.startswith("#"):
+            continue
+        cpu, core, socket, online = line.split(",")
+        if online == "Y" and int(cpu) in available:
+            selected.setdefault((socket, core), cpu)
+    if not selected:
+        raise RuntimeError("no available physical cores")
+    return ",".join(selected.values())
+
+
+def invoke(affinity, args, log):
+    command = ["timeout", "-k", "2s", "30s", "taskset", "-c", affinity, *map(str, args)]
+    log.write(f"$ {shlex.join(command)}\n")
+    execution = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    log.write(execution.stdout)
+    if execution.stderr:
+        log.write(execution.stderr)
+    log.write(f"exit {execution.returncode}\n")
+    log.flush()
+    execution.check_returncode()
+    return execution.stdout.strip()
+
+
+def percentile(values, fraction):
+    return sorted(values)[math.ceil(len(values) * fraction) - 1]
+
+
+def write_summary(directory):
+    grouped = {}
+    with (directory / "samples.csv").open() as data:
+        for row in csv.DictReader(data):
+            if row["phase"] == "sample":
+                grouped.setdefault((int(row["workload"]), row["engine"]), []).append(row)
+
+    with (directory / "summary.csv").open("w", newline="") as handle:
+        output = csv.writer(handle)
+        output.writerow(["workload", "engine", "n", "primary_median", "primary_p95",
+                         "secondary_median", "secondary_p95", "checksum_min", "checksum_max"])
+        for (workload, engine), rows in grouped.items():
+            primary = [float(row["primary"]) for row in rows]
+            secondary = [float(row["secondary"]) for row in rows]
+            check = [int(row["checksum"]) for row in rows]
+            output.writerow([workload, engine, len(rows),
+                             statistics.median(primary), percentile(primary, .95),
+                             statistics.median(secondary), percentile(secondary, .95),
+                             min(check), max(check)])
+
+
+def run(args):
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    affinity = args.cpus or physical_affinity()
+    threads = int(subprocess.check_output(["taskset", "-c", affinity, "nproc"], text=True))
+    directory = args.out.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    workloads = args.workloads or list(ROWS)
+    with (directory / "host.txt").open("w") as metadata:
+        print(f"Platform: {platform.platform()}\nAffinity: {affinity}\nWorkers: {threads}", file=metadata)
+        for command in (["date", "-Iseconds"], ["lscpu"], ["g++", "--version"], ["rustc", "--version"],
+                        ["go", "version"], ["pkg-config", "--modversion", "tbb", "liburing", "libhwy"]):
+            print(shlex.join(command), file=metadata)
+            print(subprocess.check_output(command, text=True), file=metadata)
+        for name in ("bench-cpp", "bench-go", "rust/release/silk-bench-rust"):
+            binary = args.build / name
+            print(f"{hashlib.sha256(binary.read_bytes()).hexdigest()}  {name}", file=metadata)
+        governor = Path(f"/sys/devices/system/cpu/cpu{affinity.split(',')[0]}/cpufreq/scaling_governor")
+        if governor.exists():
+            print(f"CPU governor: {governor.read_text().strip()}", file=metadata)
+    with (directory / "run.log").open("w") as log, (directory / "samples.csv").open("w", newline="") as raw:
+        cpu = args.build / "bench-cpp"
+        calibration = int(invoke(affinity.split(",")[0], [cpu, "calibrate"], log))
+        print(f"W5 calibration: {calibration} SplitMix64 iterations", flush=True)
+        (directory / "calibration.txt").write_text(f"{calibration}\n")
+        writer = csv.writer(raw)
+        writer.writerow(["workload", "engine", "phase", "index", "primary", "secondary", "checksum"])
+        verified = {}
+        for workload in workloads:
+            for engine in ROWS[workload]:
+                if args.engines and engine not in args.engines:
+                    continue
+                executable = args.build / BINARIES.get(engine, "bench-cpp")
+                target = args.warmups + args.samples
+                offset = 0
+                # W4 may be slower than the per-process deadline. W7 always
+                # measures a fresh child with its own idle-RSS baseline.
+                if workload == 6:
+                    batch = target
+                elif workload == 7 or workload == 4 and engine == "silk":
+                    batch = 1
+                else:
+                    batch = min(target, 5)
+                while offset < target:
+                    n = min(batch, target - offset)
+                    raw_rows = invoke(affinity, [executable, workload, engine, threads, n, calibration], log)
+                    samples = raw_rows.splitlines()
+                    if len(samples) != n:
+                        raise RuntimeError(f"{engine} W{workload} emitted {len(samples)} rows, expected {n}")
+                    for sample in samples:
+                        a, b, checksum = sample.split(",")
+                        if not math.isfinite(float(a)) or not math.isfinite(float(b)) or float(a) < 0:
+                            raise RuntimeError(f"invalid measured values: {sample}")
+                        checksum = int(checksum)
+                        if workload in EXPECTED and checksum != EXPECTED[workload]:
+                            raise RuntimeError(f"invalid completion count: {sample}")
+                        if workload in (1, 3) and verified.setdefault(workload, checksum) != checksum:
+                            raise RuntimeError(f"cross-language checksum mismatch on W{workload}: {sample}")
+                        phase = "warmup" if offset < args.warmups else "sample"
+                        index = offset + 1 if phase == "warmup" else offset - args.warmups + 1
+                        writer.writerow([workload, engine, phase, index, a, b, checksum])
+                        offset += 1
+                    raw.flush()
+                print(f"W{workload} {engine:12} {args.warmups} warmups, {args.samples} samples", flush=True)
+                write_summary(directory)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, default=ROOT / "build")
+    parser.add_argument("--out", type=Path, default=ROOT / "artifacts" / "benchmarks")
+    parser.add_argument("--cpus", help="Comma-separated logical CPUs, one per physical core")
+    parser.add_argument("--warmups", type=int, default=5)
+    parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--workloads", type=int, choices=ROWS, nargs="+")
+    parser.add_argument("--engines", nargs="+")
+    options = parser.parse_args()
+    options.build = options.build.resolve()
+    if options.warmups < 1 or options.samples < 1:
+        sys.exit("warmups and samples must both be positive")
+    run(options)

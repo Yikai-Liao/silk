@@ -1,0 +1,4 @@
+/build/
+/benchmarks/rust/target/
+/core
+/core.*

@@ -1,0 +1,6 @@
++zsh:3> wine --version
+wine-10.0-20260425 (CachyOS)
++zsh:4> WINEDEBUG=-all WINEPREFIX=/home/lyk/silk/build/wine timeout -k 2s 30s wine /home/lyk/silk/build/gates/06-windows.exe 1
+PASS test_all backend=IOCP workers=1 hwy=SCALAR
++zsh:5> WINEDEBUG=-all WINEPREFIX=/home/lyk/silk/build/wine timeout -k 2s 30s wine /home/lyk/silk/build/gates/06-windows.exe 8
+PASS test_all backend=IOCP workers=8 hwy=SCALAR

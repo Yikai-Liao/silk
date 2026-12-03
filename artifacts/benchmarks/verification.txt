@@ -1,0 +1,3 @@
+39 framework/workload rows; 195 warmups; 780 official measurements.
+All 975 CSV data records exactly match captured process output.
+All published medians and nearest-rank P95 values recomputed from the raw data.

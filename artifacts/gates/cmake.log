@@ -1,0 +1,15 @@
+-- Configuring done (0.0s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/lyk/silk/build/cmake
+[ 50%] Building CXX object CMakeFiles/silk_test.dir/tests/test_all.cpp.o
+[100%] Linking CXX executable silk_test
+[100%] Built target silk_test
+Test project /home/lyk/silk/build/cmake
+    Start 1: silk_test_1
+1/2 Test #1: silk_test_1 ......................   Passed    0.45 sec
+    Start 2: silk_test_8
+2/2 Test #2: silk_test_8 ......................   Passed    0.39 sec
+
+100% tests passed out of 2
+
+Total Test time (real) =   0.84 sec
