@@ -50,7 +50,7 @@ fn cpu(workload: u32) -> (f64, f64, u64) {
                 partial.iter().sum::<f32>()
             }).sum();
             let time = start.elapsed().as_nanos() as f64;
-            assert!((3140000.0..3150000.0).contains(&answer));
+            assert!((f64::from(answer) - 3145727.8125).abs() <= 2.0);
             (time / 1e6, (n * 8) as f64 / time, answer as u64)
         }
         _ => {
@@ -95,11 +95,11 @@ async fn memory() -> ! {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    println!("{:.12},0,{COUNT}", (rss() - before) as f64 / COUNT as f64);
+    println!("{:.12},0,{COUNT},{COUNT}", (rss() - before) as f64 / COUNT as f64);
     std::process::exit(0);
 }
 
-async fn networking(workload: u32, bridge: bool, rounds: u32) -> (f64, f64, u64) {
+async fn networking(workload: u32, bridge: bool, rounds: u32) -> (f64, f64, u64, usize) {
     let load = if workload == 4 { 512 } else { 256 };
     let count = if workload == 4 { load } else { load + 8 };
     let mut clients = Vec::with_capacity(count);
@@ -144,13 +144,14 @@ async fn networking(workload: u32, bridge: bool, rounds: u32) -> (f64, f64, u64)
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 bytes[0] = i as u8;
+                let measured = workload == 4 || probe && finished.load(Ordering::Relaxed) < load;
                 let begun = Instant::now();
                 left.write_all(&bytes[..size]).await.unwrap();
                 left.read_exact(&mut bytes[..64]).await.unwrap();
                 let latency = begun.elapsed().as_secs_f64() * 1e6;
                 let target = if probe { i as u8 } else { expected[i % 256] };
                 assert_eq!(bytes[0], target);
-                if workload == 4 || probe && finished.load(Ordering::Relaxed) < load {
+                if measured {
                     samples.push(latency);
                 }
             }
@@ -170,10 +171,12 @@ async fn networking(workload: u32, bridge: bool, rounds: u32) -> (f64, f64, u64)
         server.await.unwrap();
     }
     samples.sort_unstable_by(f64::total_cmp);
+    assert!(!samples.is_empty());
+    if workload == 4 { assert_eq!(samples.len(), PINGS); }
     let p = if workload == 4 { 0.5 } else { 0.99 };
     let latency = samples[(p * samples.len() as f64).ceil() as usize - 1];
     let total = if workload == 4 { PINGS } else { load * TURNS };
-    (total as f64 / elapsed, latency, total as u64)
+    (total as f64 / elapsed, latency, total as u64, samples.len())
 }
 
 fn main() {
@@ -190,7 +193,7 @@ fn main() {
     if workload <= 3 {
         for _ in 0..samples {
             let (a, b, c) = cpu(workload);
-            println!("{a:.12},{b:.12},{c}");
+            println!("{a:.12},{b:.12},{c},0");
         }
         return;
     }
@@ -205,8 +208,8 @@ fn main() {
             memory().await;
         }
         for _ in 0..samples {
-            let (a, b, c) = networking(workload, engine == "tokio-rayon", rounds).await;
-            println!("{a:.12},{b:.12},{c}");
+            let (a, b, c, observed) = networking(workload, engine == "tokio-rayon", rounds).await;
+            println!("{a:.12},{b:.12},{c},{observed}");
         }
     });
 }

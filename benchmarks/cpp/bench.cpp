@@ -3,6 +3,8 @@
 #include <boost/asio.hpp>
 #include <liburing.h>
 #include <omp.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/global_control.h>
 #include <oneapi/tbb/parallel_reduce.h>
@@ -33,6 +35,7 @@ struct measurement {
     double primary;
     double secondary = 0;
     std::uint64_t checksum = 0;
+    std::size_t observations = 0;
 };
 
 static double nanoseconds(clock_type::time_point start) {
@@ -61,7 +64,7 @@ static void escape(const T& value) {
 }
 
 static double percentile(std::vector<double> values, double p) {
-    if (values.empty()) return 0;
+    check(!values.empty());
     const auto i = static_cast<std::size_t>(std::ceil(p * values.size())) - 1;
     std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(i), values.end());
     return values[i];
@@ -148,7 +151,7 @@ static measurement cpu_work(int workload, engine which, tf::Executor* taskflow) 
         const auto sum = which == engine::silk ? silk::dot<float>(x, y) :
                          cpu_reduce<float>(which, taskflow, n, 65536, each, bulk);
         const auto elapsed = nanoseconds(start);
-        check(sum > 3140000 && sum < 3150000);
+        check(std::abs(static_cast<double>(sum) - 3145727.8125) <= 2.0);
         return {elapsed / 1e6, 2.0 * n * sizeof(float) / elapsed, static_cast<std::uint64_t>(sum)};
     }
     constexpr std::size_t n = 4096;
@@ -196,7 +199,7 @@ struct io_work {
         count(kind == 4 ? 512 : 264), load_streams(kind == 4 ? 512 : 256) {
         if (kind == 5) {
             for (std::size_t i = 0; i < expected.size(); ++i) {
-                expected[i] = static_cast<std::byte>(hashes(i, hashes_per_request));
+                expected[i] = response_marker(static_cast<std::byte>(i));
             }
         }
         connections = std::make_unique<connection[]>(count);
@@ -214,20 +217,28 @@ struct io_work {
         return workload == 4 || link.probe ? 64 : 128;
     }
 
-    void respond(connection& link, std::span<std::byte> payload) const {
-        if (workload == 5 && !link.probe) {
-            auto seed = std::to_integer<std::uint64_t>(payload.front());
-            payload.front() = static_cast<std::byte>(hashes(seed, hashes_per_request));
-        }
+    bool needs_compute(const connection& link) const noexcept {
+        return workload == 5 && !link.probe;
     }
 
-    void recorded(connection& link, std::size_t i, std::byte reply, clock_type::time_point started) const {
+    std::byte response_marker(std::byte marker) const noexcept {
+        return static_cast<std::byte>(hashes(std::to_integer<std::uint64_t>(marker), hashes_per_request));
+    }
+
+    void respond(const connection& link, std::span<std::byte> payload) const noexcept {
+        if (needs_compute(link)) payload.front() = response_marker(payload.front());
+    }
+
+    bool measure(const connection& link) const noexcept {
+        return workload == 4 || (link.probe && finished.load(std::memory_order_relaxed) < load_streams);
+    }
+
+    void recorded(connection& link, std::size_t i, std::byte reply, clock_type::time_point started,
+                  bool measured) const {
         const auto elapsed = nanoseconds(started);
         const auto marker = static_cast<std::byte>(i);
-        check(reply == (workload == 5 && !link.probe ? expected[static_cast<unsigned char>(marker)] : marker));
-        if (!link.samples.empty() && (!link.probe || finished.load(std::memory_order_relaxed) < load_streams)) {
-            link.samples[i] = elapsed;
-        }
+        check(reply == (needs_compute(link) ? expected[static_cast<unsigned char>(marker)] : marker));
+        if (measured) link.samples[i] = elapsed;
     }
 
     void client_finished(const connection& link) {
@@ -245,8 +256,10 @@ struct io_work {
         }
         const auto total = workload == 4 ? w4_cycles : load_streams * w5_per_flow;
         check(finished.load() == load_streams && elapsed > 0);
+        const auto observations = samples.size();
+        check(workload == 4 ? observations == total : observations > 0);
         return {static_cast<double>(total) * 1e9 / elapsed,
-                percentile(std::move(samples), workload == 4 ? 0.5 : 0.99) / 1000, total};
+                percentile(std::move(samples), workload == 4 ? 0.5 : 0.99) / 1000, total, observations};
     }
 };
 
@@ -259,22 +272,22 @@ static silk::flow<> silk_endpoint(io_work* work, std::size_t task) {
     const auto reply = std::span(buffer).first(64);
     for (std::size_t i = 0; i < link.turns; ++i) {
         if (server) {
-            if (work->workload == 4 || link.probe) {
+            if (!work->needs_compute(link)) {
                 check((co_await silk::co::read_then_write({fd}, req, reply)).has_value());
             } else {
                 (void)co_await silk::io::read_exact(fd, req);
-                const auto seed = std::to_integer<std::uint64_t>(buffer.front());
-                const auto rounds = work->hashes_per_request;
-                buffer.front() = static_cast<std::byte>(co_await silk::co::compute(
-                    [seed, rounds] { return hashes(seed, rounds); }));
+                const auto seed = buffer.front();
+                buffer.front() = co_await silk::co::compute(
+                    [work, seed] { return work->response_marker(seed); });
                 (void)co_await silk::io::write_all(fd, reply);
             }
         } else {
             if (link.probe) co_await silk::co::sleep_for(1ms);
             buffer[0] = static_cast<std::byte>(i);
+            const auto measured = work->measure(link);
             const auto started = clock_type::now();
             check((co_await silk::co::write_then_read({fd}, req, reply)).has_value());
-            work->recorded(link, i, buffer[0], started);
+            work->recorded(link, i, buffer[0], started, measured);
         }
     }
     if (!server) work->client_finished(link);
@@ -299,10 +312,11 @@ static asio::awaitable<void> asio_endpoint(io_work* work, std::size_t task,
                 co_await timer.async_wait(asio::use_awaitable);
             }
             buffer[0] = static_cast<std::byte>(i);
+            const auto measured = work->measure(link);
             const auto started = clock_type::now();
             (void)co_await asio::async_write(socket, req, asio::use_awaitable);
             (void)co_await asio::async_read(socket, reply, asio::use_awaitable);
-            work->recorded(link, i, buffer[0], started);
+            work->recorded(link, i, buffer[0], started, measured);
         }
     }
     if (!server) work->client_finished(link);
@@ -318,6 +332,7 @@ struct ring_endpoint {
     clock_type::time_point started{};
     __kernel_timespec pause{0, 1000000};
     std::array<std::byte, 128> bytes{};
+    bool measured = false;
 };
 
 class ring_runner {
@@ -338,6 +353,7 @@ class ring_runner {
             if (request) io_uring_prep_recv(sqe, fd, data, size - endpoint.copied, 0);
             else io_uring_prep_send(sqe, fd, data, size - endpoint.copied, MSG_NOSIGNAL);
             if (!endpoint.server && !endpoint.second_phase && endpoint.copied == 0) {
+                endpoint.measured = work_.measure(*endpoint.link);
                 endpoint.started = clock_type::now();
             }
         }
@@ -365,7 +381,7 @@ class ring_runner {
         } else {
             endpoint.second_phase = false;
             if (!endpoint.server) {
-                work_.recorded(*endpoint.link, endpoint.i, endpoint.bytes[0], endpoint.started);
+                work_.recorded(*endpoint.link, endpoint.i, endpoint.bytes[0], endpoint.started, endpoint.measured);
             }
             if (++endpoint.i == endpoint.link->turns) {
                 if (!endpoint.server) work_.client_finished(*endpoint.link);
@@ -382,7 +398,8 @@ class ring_runner {
 
 public:
     ring_runner(io_work& work, unsigned worker, unsigned threads) : work_(work) {
-        check(io_uring_queue_init(512, &ring_, 0) == 0);
+        const auto endpoints = 2 * ((work.count + threads - 1) / threads);
+        check(io_uring_queue_init(static_cast<unsigned>(std::max<std::size_t>(512, endpoints)), &ring_, 0) == 0);
         for (std::size_t i = worker; i < work.count; i += threads) {
             auto* link = &work.connections[i];
             endpoints_.push_back({link, false, false, link->probe});
@@ -416,18 +433,21 @@ static measurement networking(int workload, engine which, unsigned threads, unsi
     io_work work(workload, hash_count);
     if (which == engine::silk) {
         auto endpoint = [&](std::size_t i) { return silk_endpoint(&work, i); };
+        (void)silk::io::backend();
         work.start = clock_type::now();
         check(silk::run(silk::detail::lanes(endpoint, work.count * 2, 2)).has_value());
     } else if (which == engine::asio) {
         asio::io_context context(threads);
+        auto keep_open = asio::make_work_guard(context);
         std::vector<std::jthread> workers;
+        for (unsigned i = 0; i < threads; ++i) workers.emplace_back([&] { context.run(); });
         work.start = clock_type::now();
         for (std::size_t i = 0; i < work.count * 2; ++i) {
             const auto fd = std::exchange(work.connections[i / 2].fd[i % 2], -1);
             asio::co_spawn(context, asio_endpoint(&work, i, asio::posix::stream_descriptor(context, fd)),
                             [](std::exception_ptr failure) { if (failure) std::rethrow_exception(failure); });
         }
-        for (unsigned i = 0; i < threads; ++i) workers.emplace_back([&] { context.run(); });
+        keep_open.reset();
     } else {
         std::vector<std::unique_ptr<ring_runner>> rings;
         for (unsigned i = 0; i < threads; ++i) {
@@ -572,20 +592,23 @@ static std::int64_t rss() {
         std::vector<__kernel_timespec> timers(count, {3600, 0});
         for (unsigned i = 0; i < threads; ++i) {
             auto& ring = rings[i];
+            int staged = 0;
             for (auto j = i; j < count; j += threads) {
                 auto* entry = io_uring_get_sqe(&ring);
                 if (!entry) {
-                    check(io_uring_submit(&ring) > 0);
+                    check(io_uring_submit(&ring) == staged);
+                    staged = 0;
                     entry = io_uring_get_sqe(&ring);
                 }
                 check(entry != nullptr);
                 io_uring_prep_timeout(entry, &timers[j], 0, 0);
+                ++staged;
             }
-            check(io_uring_submit(&ring) > 0);
+            if (staged) check(io_uring_submit(&ring) == staged);
         }
         std::this_thread::sleep_for(100ms);
         std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
-                  << ",0," << count << std::endl;
+                  << ",0," << count << ',' << count << std::endl;
         std::_Exit(0);
     }
     if (which == engine::silk) {
@@ -615,12 +638,12 @@ static std::int64_t rss() {
         registered.wait();
         std::this_thread::sleep_for(100ms);
         std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
-                  << ",0," << count << std::endl;
+                  << ",0," << count << ',' << count << std::endl;
         std::_Exit(0);
     }
     std::this_thread::sleep_for(100ms);
     std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
-              << ",0," << count << std::endl;
+              << ",0," << count << ',' << count << std::endl;
     std::_Exit(0);
 }
 
@@ -670,6 +693,6 @@ int main(int argc, char** argv) {
         const auto sample = w <= 3 ? cpu_work(w, which, taskflow.get()) :
             w <= 5 ? networking(w, which, threads, hash_count) : isolated(which, threads);
         std::cout << std::setprecision(12) << sample.primary << ',' << sample.secondary << ','
-                  << sample.checksum << std::endl;
+                  << sample.checksum << ',' << sample.observations << std::endl;
     }
 }

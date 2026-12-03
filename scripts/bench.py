@@ -86,6 +86,23 @@ def write_summary(directory):
                              min(check), max(check)])
 
 
+def batches(workload, engines, warmups, samples):
+    if workload == 6:
+        # Keep both crash-isolation baselines alive through warmup and sample
+        # phases so an initialized worker pool can actually be measured.
+        for engine in engines:
+            yield engine, 0, warmups + samples
+        return
+
+    batch = 1 if workload == 7 else 5
+    for phase_start, length in ((0, warmups), (warmups, samples)):
+        for block, offset in enumerate(range(0, length, batch)):
+            rotation = block % len(engines)
+            ordered = engines[rotation:] + engines[:rotation]
+            for engine in ordered:
+                yield engine, phase_start + offset, min(batch, length - offset)
+
+
 def run(args):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     affinity = args.cpus or physical_affinity()
@@ -106,50 +123,47 @@ def run(args):
         if governor.exists():
             print(f"CPU governor: {governor.read_text().strip()}", file=metadata)
     with (directory / "run.log").open("w") as log, (directory / "samples.csv").open("w", newline="") as raw:
-        cpu = args.build / "bench-cpp"
-        calibration = int(invoke(affinity.split(",")[0], [cpu, "calibrate"], log))
-        print(f"W5 calibration: {calibration} SplitMix64 iterations", flush=True)
-        (directory / "calibration.txt").write_text(f"{calibration}\n")
         writer = csv.writer(raw)
-        writer.writerow(["workload", "engine", "phase", "index", "primary", "secondary", "checksum"])
+        writer.writerow(["workload", "engine", "phase", "index", "primary", "secondary", "checksum", "observations"])
         verified = {}
         for workload in workloads:
-            for engine in ROWS[workload]:
-                if args.engines and engine not in args.engines:
-                    continue
+            engines = tuple(engine for engine in ROWS[workload] if not args.engines or engine in args.engines)
+            if not engines:
+                continue
+            calibration = 0
+            if workload == 5:
+                calibration = args.splitmix_rounds or int(
+                    invoke(affinity.split(",")[0], [args.build / "bench-cpp", "calibrate"], log))
+                print(f"W5 calibration: {calibration} SplitMix64 iterations", flush=True)
+                (directory / "calibration.txt").write_text(f"{calibration}\n")
+                log.write(f"W5 iterations {calibration}\n")
+            for engine, start, count in batches(workload, engines, args.warmups, args.samples):
                 executable = args.build / BINARIES.get(engine, "bench-cpp")
-                target = args.warmups + args.samples
-                offset = 0
-                # W4 may be slower than the per-process deadline. W7 always
-                # measures a fresh child with its own idle-RSS baseline.
-                if workload == 6:
-                    batch = target
-                elif workload == 7 or workload == 4 and engine == "silk":
-                    batch = 1
-                else:
-                    batch = min(target, 5)
-                while offset < target:
-                    n = min(batch, target - offset)
-                    raw_rows = invoke(affinity, [executable, workload, engine, threads, n, calibration], log)
-                    samples = raw_rows.splitlines()
-                    if len(samples) != n:
-                        raise RuntimeError(f"{engine} W{workload} emitted {len(samples)} rows, expected {n}")
-                    for sample in samples:
-                        a, b, checksum = sample.split(",")
-                        if not math.isfinite(float(a)) or not math.isfinite(float(b)) or float(a) < 0:
-                            raise RuntimeError(f"invalid measured values: {sample}")
-                        checksum = int(checksum)
-                        if workload in EXPECTED and checksum != EXPECTED[workload]:
-                            raise RuntimeError(f"invalid completion count: {sample}")
-                        if workload in (1, 3) and verified.setdefault(workload, checksum) != checksum:
-                            raise RuntimeError(f"cross-language checksum mismatch on W{workload}: {sample}")
-                        phase = "warmup" if offset < args.warmups else "sample"
-                        index = offset + 1 if phase == "warmup" else offset - args.warmups + 1
-                        writer.writerow([workload, engine, phase, index, a, b, checksum])
-                        offset += 1
-                    raw.flush()
-                print(f"W{workload} {engine:12} {args.warmups} warmups, {args.samples} samples", flush=True)
-                write_summary(directory)
+                raw_rows = invoke(affinity, [executable, workload, engine, threads, count, calibration], log)
+                samples = raw_rows.splitlines()
+                if len(samples) != count:
+                    raise RuntimeError(f"{engine} W{workload} emitted {len(samples)} rows, expected {count}")
+                for offset, sample in enumerate(samples, start):
+                    a, b, checksum, observations = sample.split(",")
+                    if not all(math.isfinite(float(value)) for value in (a, b)) or float(a) < 0:
+                        raise RuntimeError(f"invalid measured values: {sample}")
+                    checksum, observations = int(checksum), int(observations)
+                    if workload in EXPECTED and checksum != EXPECTED[workload]:
+                        raise RuntimeError(f"invalid completion count: {sample}")
+                    if workload == 2 and not 3145725 <= checksum <= 3145729:
+                        raise RuntimeError(f"invalid W2 dot product: {sample}")
+                    if workload in (1, 3) and verified.setdefault(workload, checksum) != checksum:
+                        raise RuntimeError(f"cross-language checksum mismatch on W{workload}: {sample}")
+                    if ((workload in (4, 7) and observations != checksum) or
+                            (workload == 5 and not 0 < observations <= 8 * 128)):
+                        raise RuntimeError(f"missing or invalid observations: {sample}")
+                    phase = "warmup" if offset < args.warmups else "sample"
+                    index = offset + 1 if phase == "warmup" else offset - args.warmups + 1
+                    writer.writerow([workload, engine, phase, index, a, b, checksum, observations])
+                raw.flush()
+                if start + count == args.warmups + args.samples:
+                    print(f"W{workload} {engine:12} {args.warmups} warmups, {args.samples} samples", flush=True)
+            write_summary(directory)
 
 
 if __name__ == "__main__":
@@ -159,10 +173,13 @@ if __name__ == "__main__":
     parser.add_argument("--cpus", help="Comma-separated logical CPUs, one per physical core")
     parser.add_argument("--warmups", type=int, default=5)
     parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--splitmix-rounds", type=int, help="Reuse a previous W5 calibration for an A/B run")
     parser.add_argument("--workloads", type=int, choices=ROWS, nargs="+")
     parser.add_argument("--engines", nargs="+")
     options = parser.parse_args()
     options.build = options.build.resolve()
+    if options.splitmix_rounds is not None and options.splitmix_rounds < 1:
+        sys.exit("splitmix-rounds must be positive")
     if options.warmups < 1 or options.samples < 1:
         sys.exit("warmups and samples must both be positive")
     run(options)

@@ -22,6 +22,7 @@ const pings = 200000
 type measurement struct {
 	primary, secondary float64
 	checksum           uint64
+	observations       int
 }
 
 func check(err error) {
@@ -93,7 +94,7 @@ func cpu(workload, threads int) measurement {
 		for i := 0; i < 100000; i++ {
 			total += float64(sumSquares(x))
 		}
-		return measurement{float64(time.Since(start).Nanoseconds()) / 100000, 0, uint64(total * 256)}
+		return measurement{float64(time.Since(start).Nanoseconds()) / 100000, 0, uint64(total * 256), 0}
 	case 2:
 		const n = 1 << 24
 		x, y := make([]float32, n), make([]float32, n)
@@ -116,10 +117,10 @@ func cpu(workload, threads int) measurement {
 			return total
 		})
 		elapsed := float64(time.Since(start).Nanoseconds())
-		if sum < 3140000 || sum > 3150000 {
+		if math.Abs(float64(sum)-3145727.8125) > 2 {
 			panic("incorrect dot product")
 		}
-		return measurement{elapsed / 1e6, 8 * n / elapsed, uint64(sum)}
+		return measurement{elapsed / 1e6, 8 * n / elapsed, uint64(sum), 0}
 	default:
 		order := make([]int, 4096)
 		work := make([]int, 4096)
@@ -143,7 +144,7 @@ func cpu(workload, threads int) measurement {
 			}
 			return total
 		})
-		return measurement{float64(time.Since(start).Nanoseconds()) / 1e6, 0, result}
+		return measurement{float64(time.Since(start).Nanoseconds()) / 1e6, 0, result, 0}
 	}
 }
 
@@ -227,6 +228,7 @@ func networking(workload, hashCount int) measurement {
 					time.Sleep(time.Millisecond)
 				}
 				bytes[0] = byte(i)
+				measured := workload == 4 || probe && finished.Load() < int64(load)
 				started := time.Now()
 				writeAll(link.left, bytes[:size])
 				_, err := io.ReadFull(link.left, bytes[:64])
@@ -239,7 +241,7 @@ func networking(workload, hashCount int) measurement {
 				if bytes[0] != target {
 					panic("invalid ping-pong response")
 				}
-				if len(link.samples) != 0 && (!probe || finished.Load() < int64(load)) {
+				if measured {
 					link.samples[i] = latency
 				}
 			}
@@ -262,7 +264,10 @@ func networking(workload, hashCount int) measurement {
 	if workload == 5 {
 		total, p = load*turns, 0.99
 	}
-	return measurement{float64(total) / elapsed, samples[int(math.Ceil(float64(len(samples))*p))-1], uint64(total)}
+	if len(samples) == 0 || workload == 4 && len(samples) != pings {
+		panic("missing latency observations")
+	}
+	return measurement{float64(total) / elapsed, samples[int(math.Ceil(float64(len(samples))*p))-1], uint64(total), len(samples)}
 }
 
 func rss() int64 {
@@ -292,7 +297,7 @@ func memory() measurement {
 	}
 	registered.Wait()
 	time.Sleep(100 * time.Millisecond)
-	return measurement{float64(rss()-before) / count, 0, count}
+	return measurement{float64(rss()-before) / count, 0, count, count}
 }
 
 func argument(i int) int {
@@ -316,6 +321,6 @@ func main() {
 		} else {
 			sample = networking(workload, hashCount)
 		}
-		fmt.Printf("%.12f,%.12f,%d\n", sample.primary, sample.secondary, sample.checksum)
+		fmt.Printf("%.12f,%.12f,%d,%d\n", sample.primary, sample.secondary, sample.checksum, sample.observations)
 	}
 }
