@@ -1138,18 +1138,31 @@ struct run_completion {
     std::condition_variable ready;
 #endif
     std::optional<result<T>> output;
+
+    template<class Value>
+    void complete(Value&& value) {
+        std::lock_guard lock(mutex);
+        output.emplace(std::forward<Value>(value));
+#if defined(_WIN32)
+        ready.store(1, std::memory_order_release);
+        WakeByAddressSingle(&ready);
+#else
+        ready.notify_one();
+#endif
+    }
 };
 
 template<class T>
 detached observe(flow<T> task, run_completion<T>* completion) {
-    auto outcome = co_await attempt(std::move(task));
-    std::lock_guard lock(completion->mutex);
-    completion->output.emplace(std::move(outcome));
-#if defined(_WIN32)
-    completion->ready.store(1, std::memory_order_release);
-    WakeByAddressSingle(&completion->ready);
-#else
-    completion->ready.notify_one();
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+        auto outcome = co_await attempt(std::move(task));
+        completion->complete(std::move(outcome));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (...) {
+        completion->complete(error{fault_kind::exception});
+    }
 #endif
 }
 
@@ -1226,11 +1239,20 @@ struct join_state : completion_group {
 
 template<std::size_t I, class T, class State>
 detached join_child(flow<T> task, State* state, clock::time_point deadline) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#else
     {
+#endif
         auto observer = attempt(std::move(task));
         observer.inherit_deadline(deadline);
         std::get<I>(state->outputs).emplace(co_await observer);
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    catch (...) {
+        std::get<I>(state->outputs).emplace(error{fault_kind::exception});
+    }
+#endif
     const auto parent = state->arrive();
     if (parent != std::noop_coroutine()) parent.resume();
 }
@@ -1291,7 +1313,12 @@ template<class T>
     std::unique_lock lock(completion.mutex);
     completion.ready.wait(lock, [&] { return completion.output.has_value(); });
 #endif
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try { return std::move(*completion.output); }
+    catch (...) { return error{fault_kind::exception}; }
+#else
     return std::move(*completion.output);
+#endif
 }
 
 namespace detail {
@@ -3284,6 +3311,12 @@ private:
     if (::setrlimit(RLIMIT_CORE, &limit) != 0) return 127;
 #if defined(__linux__)
     // core_pattern can pipe a dump to a helper even with a zero rlimit.
+    struct disable_core_helper {
+        int previous = ::prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+        ~disable_core_helper() {
+            if (previous == 1) (void)::prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+        }
+    } dumpability;
     if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 127;
 #endif
     const auto in = detail::worker_socket;
@@ -3750,29 +3783,35 @@ class pipe_chain {
                     std::invoke(emit, lane_index, i, std::forward<decltype(value)>(value));
                 };
                 std::optional<error> failure_for_item;
-                if constexpr (has_async_map) {
-                    auto outcome = co_await attempt(async_apply<0>(
-                        detail::hold_item(start[position]), forward, i, wait));
-                    if (!outcome) failure_for_item = outcome.error();
-                } else {
-                    std::optional<native_handle> fd;
-                    apply<0, read_index>(start[position],
-                        [&](auto&& value) { fd.emplace(static_cast<native_handle>(value)); }, i);
-                    if (!fd) continue;
-                    byte_buffer buffer(std::get<read_index>(stages_).bytes);
-                    auto outcome = co_await attempt(io::read(*fd, buffer.writable()).timeout(wait));
-                    if (outcome) {
-                        buffer.truncate(outcome.value());
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-                        try { apply<read_index + 1, end>(std::move(buffer), forward, i); }
-                        catch (...) { failure_for_item = error{fault_kind::exception}; }
+                try {
 #else
-                        apply<read_index + 1, end>(std::move(buffer), forward, i);
+                {
 #endif
+                    if constexpr (has_async_map) {
+                        auto outcome = co_await attempt(async_apply<0>(
+                            detail::hold_item(start[position]), forward, i, wait));
+                        if (!outcome) failure_for_item = outcome.error();
                     } else {
-                        failure_for_item = outcome.error();
+                        std::optional<native_handle> fd;
+                        apply<0, read_index>(start[position],
+                            [&](auto&& value) { fd.emplace(static_cast<native_handle>(value)); }, i);
+                        if (!fd) continue;
+                        byte_buffer buffer(std::get<read_index>(stages_).bytes);
+                        auto outcome = co_await attempt(io::read(*fd, buffer.writable()).timeout(wait));
+                        if (outcome) {
+                            buffer.truncate(outcome.value());
+                            apply<read_index + 1, end>(std::move(buffer), forward, i);
+                        } else {
+                            failure_for_item = outcome.error();
+                        }
                     }
                 }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+                catch (...) {
+                    failure_for_item = error{fault_kind::exception};
+                }
+#endif
                 if constexpr (!ignores_errors) {
                     if (failure_for_item) {
                         std::lock_guard lock(failure_mutex);
@@ -3908,8 +3947,9 @@ public:
         return total(std::size_t{}, [](auto& part, auto&&) { ++part; });
     }
 
-    // Asynchronous ordered terminals retain emitted values beyond the source
-    // buffer's lifetime. Their outputs must own data read from the packet.
+    // An ordered async terminal retains each projection beyond its stage.
+    // A projection must own its data or borrow storage that outlives consumption.
+    // A collected element's borrowed storage must also outlive that element.
     template<class Acc, class Fn>
     [[nodiscard]] auto reduce(Acc initial, Fn fn) {
         auto fold = [&](auto&& value) {

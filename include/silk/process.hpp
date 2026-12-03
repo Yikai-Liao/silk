@@ -653,6 +653,12 @@ private:
     if (::setrlimit(RLIMIT_CORE, &limit) != 0) return 127;
 #if defined(__linux__)
     // core_pattern can pipe a dump to a helper even with a zero rlimit.
+    struct disable_core_helper {
+        int previous = ::prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+        ~disable_core_helper() {
+            if (previous == 1) (void)::prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+        }
+    } dumpability;
     if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 127;
 #endif
     const auto in = detail::worker_socket;

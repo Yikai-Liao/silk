@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 #include <string_view>
 
 using namespace std::chrono_literals;
@@ -224,6 +225,39 @@ void batched_paths() {
     CHECK(silk::run(silk::io::read_exact(pair.fd[0], server_data).timeout(1s)).value() == 2);
 }
 
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+struct fragile_value {
+    int remaining;
+
+    explicit fragile_value(int moves) : remaining(moves) {}
+    fragile_value(fragile_value&& other) : remaining(other.remaining - 1) {
+        if (remaining == 0) throw std::runtime_error("result move");
+    }
+};
+
+silk::flow<fragile_value> fragile(int moves) {
+    co_return fragile_value(moves);
+}
+
+void exception_boundaries() {
+    for (int moves : {2, 3, 4}) {
+        auto outcome = silk::run(fragile(moves));
+        CHECK(!outcome && outcome.error().kind == silk::fault_kind::exception);
+    }
+    auto [child] = silk::all(fragile(2));
+    CHECK(!child && child.error().kind == silk::fault_kind::exception);
+
+    sockets pair;
+    pair.send_byte();
+    const auto items = std::array{0, 1};
+    auto collected = silk::par(items).map([&](int index) -> silk::native_handle {
+        if (index == 0) throw std::runtime_error("descriptor");
+        return pair.fd[0];
+    }).read(1).timeout(50ms).ignore_errors().count();
+    CHECK(collected == 1);
+}
+#endif
+
 void protocols() {
     CHECK(silk::run(joined_deadline().timeout(20ms)));
     std::vector<int> trace;
@@ -352,6 +386,9 @@ int main(int argc, char** argv) {
     batched_paths();
     reentrant();
     independent_pins(nthreads);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    exception_boundaries();
+#endif
     isolation();
     CHECK(silk::run(recurse(1024)).value() == 1024);
     std::cout << "PASS test_all backend=" << silk::io::backend()

@@ -300,18 +300,31 @@ struct run_completion {
     std::condition_variable ready;
 #endif
     std::optional<result<T>> output;
+
+    template<class Value>
+    void complete(Value&& value) {
+        std::lock_guard lock(mutex);
+        output.emplace(std::forward<Value>(value));
+#if defined(_WIN32)
+        ready.store(1, std::memory_order_release);
+        WakeByAddressSingle(&ready);
+#else
+        ready.notify_one();
+#endif
+    }
 };
 
 template<class T>
 detached observe(flow<T> task, run_completion<T>* completion) {
-    auto outcome = co_await attempt(std::move(task));
-    std::lock_guard lock(completion->mutex);
-    completion->output.emplace(std::move(outcome));
-#if defined(_WIN32)
-    completion->ready.store(1, std::memory_order_release);
-    WakeByAddressSingle(&completion->ready);
-#else
-    completion->ready.notify_one();
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+        auto outcome = co_await attempt(std::move(task));
+        completion->complete(std::move(outcome));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (...) {
+        completion->complete(error{fault_kind::exception});
+    }
 #endif
 }
 
@@ -388,11 +401,20 @@ struct join_state : completion_group {
 
 template<std::size_t I, class T, class State>
 detached join_child(flow<T> task, State* state, clock::time_point deadline) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#else
     {
+#endif
         auto observer = attempt(std::move(task));
         observer.inherit_deadline(deadline);
         std::get<I>(state->outputs).emplace(co_await observer);
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    catch (...) {
+        std::get<I>(state->outputs).emplace(error{fault_kind::exception});
+    }
+#endif
     const auto parent = state->arrive();
     if (parent != std::noop_coroutine()) parent.resume();
 }
@@ -453,7 +475,12 @@ template<class T>
     std::unique_lock lock(completion.mutex);
     completion.ready.wait(lock, [&] { return completion.output.has_value(); });
 #endif
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try { return std::move(*completion.output); }
+    catch (...) { return error{fault_kind::exception}; }
+#else
     return std::move(*completion.output);
+#endif
 }
 
 namespace detail {

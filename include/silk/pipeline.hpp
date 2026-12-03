@@ -342,29 +342,35 @@ class pipe_chain {
                     std::invoke(emit, lane_index, i, std::forward<decltype(value)>(value));
                 };
                 std::optional<error> failure_for_item;
-                if constexpr (has_async_map) {
-                    auto outcome = co_await attempt(async_apply<0>(
-                        detail::hold_item(start[position]), forward, i, wait));
-                    if (!outcome) failure_for_item = outcome.error();
-                } else {
-                    std::optional<native_handle> fd;
-                    apply<0, read_index>(start[position],
-                        [&](auto&& value) { fd.emplace(static_cast<native_handle>(value)); }, i);
-                    if (!fd) continue;
-                    byte_buffer buffer(std::get<read_index>(stages_).bytes);
-                    auto outcome = co_await attempt(io::read(*fd, buffer.writable()).timeout(wait));
-                    if (outcome) {
-                        buffer.truncate(outcome.value());
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-                        try { apply<read_index + 1, end>(std::move(buffer), forward, i); }
-                        catch (...) { failure_for_item = error{fault_kind::exception}; }
+                try {
 #else
-                        apply<read_index + 1, end>(std::move(buffer), forward, i);
+                {
 #endif
+                    if constexpr (has_async_map) {
+                        auto outcome = co_await attempt(async_apply<0>(
+                            detail::hold_item(start[position]), forward, i, wait));
+                        if (!outcome) failure_for_item = outcome.error();
                     } else {
-                        failure_for_item = outcome.error();
+                        std::optional<native_handle> fd;
+                        apply<0, read_index>(start[position],
+                            [&](auto&& value) { fd.emplace(static_cast<native_handle>(value)); }, i);
+                        if (!fd) continue;
+                        byte_buffer buffer(std::get<read_index>(stages_).bytes);
+                        auto outcome = co_await attempt(io::read(*fd, buffer.writable()).timeout(wait));
+                        if (outcome) {
+                            buffer.truncate(outcome.value());
+                            apply<read_index + 1, end>(std::move(buffer), forward, i);
+                        } else {
+                            failure_for_item = outcome.error();
+                        }
                     }
                 }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+                catch (...) {
+                    failure_for_item = error{fault_kind::exception};
+                }
+#endif
                 if constexpr (!ignores_errors) {
                     if (failure_for_item) {
                         std::lock_guard lock(failure_mutex);
@@ -500,8 +506,9 @@ public:
         return total(std::size_t{}, [](auto& part, auto&&) { ++part; });
     }
 
-    // Asynchronous ordered terminals retain emitted values beyond the source
-    // buffer's lifetime. Their outputs must own data read from the packet.
+    // An ordered async terminal retains each projection beyond its stage.
+    // A projection must own its data or borrow storage that outlives consumption.
+    // A collected element's borrowed storage must also outlive that element.
     template<class Acc, class Fn>
     [[nodiscard]] auto reduce(Acc initial, Fn fn) {
         auto fold = [&](auto&& value) {
