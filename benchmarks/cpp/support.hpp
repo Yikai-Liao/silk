@@ -67,16 +67,19 @@ inline double percentile(std::vector<double> values, double p) {
     return values[i];
 }
 
-inline bool pipe_copy(int fd, std::span<std::byte> bytes, bool writing) {
+template<auto Transfer, class Byte>
+bool transfer_all(int fd, std::span<Byte> bytes) {
     while (!bytes.empty()) {
-        const auto n = writing ? ::write(fd, bytes.data(), bytes.size())
-                               : ::read(fd, bytes.data(), bytes.size());
+        const auto n = Transfer(fd, bytes.data(), bytes.size());
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         bytes = bytes.subspan(static_cast<std::size_t>(n));
     }
     return true;
 }
+
+inline bool read_all_fd(int fd, std::span<std::byte> bytes) { return transfer_all<::read>(fd, bytes); }
+inline bool write_all_fd(int fd, std::span<const std::byte> bytes) { return transfer_all<::write>(fd, bytes); }
 
 // Both process benchmarks share the same crash policy and blocking copy
 // baseline. The child uses inherited scratch storage and only runs the kernel.
@@ -98,6 +101,7 @@ auto fork_worker(std::span<T> input, std::span<T> scratch, const Kernel& kernel)
         if (in < 0 || out < 0 || ::dup2(in, 3) < 0 || ::dup2(out, 4) < 0) _exit(127);
         // fork alone retains other lanes' pipe ends. Close them before
         // computing so a peer crash produces EOF without unrelated delay.
+        for (int fd = 0; fd < 3; ++fd) ::close(fd);
 #if defined(SYS_close_range)
         if (::syscall(SYS_close_range, 5u, UINT_MAX, 0u) != 0)
 #endif
@@ -106,17 +110,17 @@ auto fork_worker(std::span<T> input, std::span<T> scratch, const Kernel& kernel)
         }
         const struct rlimit limit{0, 0};
         if (::setrlimit(RLIMIT_CORE, &limit) != 0 || ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) _exit(127);
-        if (!pipe_copy(3, std::as_writable_bytes(scratch), false)) _exit(127);
+        if (!read_all_fd(3, std::as_writable_bytes(scratch))) _exit(127);
         auto value = kernel(std::span<const T>(scratch));
-        const auto written = pipe_copy(4, std::as_writable_bytes(std::span{&value, 1u}), true);
+        const auto written = write_all_fd(4, std::as_bytes(std::span{&value, 1u}));
         _exit(written ? 0 : 127);
     }
     ::close(to_child[0]);
     ::close(from_child[1]);
-    check(pipe_copy(to_child[1], std::as_writable_bytes(input), true));
+    check(write_all_fd(to_child[1], std::as_bytes(input)));
     ::close(to_child[1]);
     value_type value{};
-    const bool read = pipe_copy(from_child[0], std::as_writable_bytes(std::span{&value, 1u}), false);
+    const bool read = read_all_fd(from_child[0], std::as_writable_bytes(std::span{&value, 1u}));
     ::close(from_child[0]);
     int status = 0;
     pid_t reaped;

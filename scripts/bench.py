@@ -163,7 +163,7 @@ def run(args):
                         raise RuntimeError(f"invalid W2 dot product: {sample}")
                     if workload in (1, 3, 8) and verified.setdefault(workload, checksum) != checksum:
                         raise RuntimeError(f"cross-language checksum mismatch on W{workload}: {sample}")
-                    fixed_observations = {4: checksum, 7: checksum, 8: 128, 10: 128}
+                    fixed_observations = {4: checksum, 7: checksum, 8: 128, 10: 8}
                     if ((workload in fixed_observations and observations != fixed_observations[workload]) or
                             (workload == 5 and not 0 < observations <= 8 * 128) or
                             (workload == 9 and (not 0 < observations <= 8 * 64 or observations % 8))):

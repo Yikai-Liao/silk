@@ -9,11 +9,15 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <numeric>
 #include <sys/mman.h>
+#include <thread>
 
 using namespace std::chrono_literals;
 namespace asio = boost::asio;
@@ -423,11 +427,10 @@ struct ingest_work {
             expected[i] = file_digest(bytes);
             if (crash_file(i)) bytes.front() = std::byte{0xff};
             files[i].value = ::memfd_create("silk-fixture", MFD_CLOEXEC);
-            check(files[i].value >= 0 && pipe_copy(files[i].value, bytes, true));
+            check(files[i].value >= 0 && write_all_fd(files[i].value, bytes));
             check(::lseek(files[i].value, 0, SEEK_SET) == 0);
         }
     }
-
 };
 
 constexpr std::size_t wave_files = 16;
@@ -447,11 +450,6 @@ struct ingest_wave {
     std::span<std::byte> target(std::size_t i) const noexcept { return buffer.local().subspan(offset(i), size(i)); }
 };
 
-template<class Fetch>
-silk::flow<> ingest_lane(Fetch* fetch, std::size_t lane, std::size_t count) {
-    for (auto i = lane; i < wave_files; i += count) co_await std::invoke(*fetch, i);
-}
-
 template<class Job>
 void blocking_workers(unsigned threads, const Job& job) {
     std::vector<std::jthread> workers;
@@ -467,13 +465,11 @@ void read_wave(engine which, unsigned threads, ingest_wave wave) {
         auto fetch = [&](std::size_t i) -> silk::flow<> {
             (void)co_await silk::io::read_exact(wave.work.files[wave.first + i].value, wave.target(i));
         };
-        constexpr std::size_t concurrency = 16;
-        auto lane = [&](std::size_t i) { return ingest_lane(&fetch, i, concurrency); };
-        check(silk::run(silk::detail::lanes(lane, concurrency)).has_value());
+        check(silk::run(silk::detail::lanes(fetch, wave_files)).has_value());
     } else {
         check(which == engine::fork_pipe);
         blocking_workers(threads, [&](std::size_t i) {
-            check(pipe_copy(wave.work.files[wave.first + i].value, wave.target(i), false));
+            check(read_all_fd(wave.work.files[wave.first + i].value, wave.target(i)));
         });
     }
 }
@@ -502,13 +498,15 @@ void digest_wave(engine which, unsigned threads, ingest_wave wave,
 // the consumer returns credit only after it has observed every process result.
 class ingest_window {
 public:
-    static constexpr std::size_t capacity = 2;
+    explicit ingest_window(std::size_t capacity) : capacity_(capacity) {}
 
-    void acquire(std::size_t index) {
+    bool acquire(std::size_t index) {
         std::unique_lock lock(mutex_);
-        if (index - consumed_ == capacity) ++stalls_;
-        changed_.wait(lock, [&] { return index - consumed_ < capacity; });
+        if (index - consumed_ == capacity_) ++stalls_;
+        changed_.wait(lock, [&] { return failure_ || index - consumed_ < capacity_; });
+        if (failure_) return false;
         peak_ = std::max(peak_, 1 + index - consumed_);
+        return true;
     }
 
     void publish() {
@@ -519,9 +517,10 @@ public:
         changed_.notify_one();
     }
 
-    void await_wave(std::size_t index) {
+    bool await_wave(std::size_t index) {
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, [&] { return index < published_; });
+        changed_.wait(lock, [&] { return failure_ || index < published_; });
+        return !failure_;
     }
 
     void consume() {
@@ -532,12 +531,24 @@ public:
         changed_.notify_one();
     }
 
+    void abort(std::exception_ptr error) {
+        {
+            std::lock_guard lock(mutex_);
+            if (!failure_) failure_ = error;
+        }
+        changed_.notify_all();
+    }
+
+    // Inspect only after the producer has joined.
+    void rethrow_failure() const { if (failure_) std::rethrow_exception(failure_); }
     std::size_t stalls() const noexcept { return stalls_; }
     std::size_t peak() const noexcept { return peak_; }
 
 private:
     std::mutex mutex_;
     std::condition_variable changed_;
+    const std::size_t capacity_;
+    std::exception_ptr failure_;
     std::size_t published_ = 0;
     std::size_t consumed_ = 0;
     std::size_t stalls_ = 0;
@@ -552,26 +563,35 @@ measurement isolated_ingest(engine which, unsigned threads) {
         return {work, buffers[wave % buffers.size()], wave * wave_files};
     };
     std::array<std::optional<std::uint64_t>, ingest_files> outputs;
+    std::array<clock_type::time_point, ingest_waves> admitted;
     std::vector<double> latency;
-    latency.reserve(ingest_files);
-    ingest_window window;
+    latency.reserve(ingest_waves);
+    ingest_window window(buffers.size());
     if (which == engine::silk) (void)silk::io::backend();
     const auto start = clock_type::now();
     std::jthread producer([&] {
-        for (std::size_t wave = 0; wave < ingest_waves; ++wave) {
-            window.acquire(wave);
-            read_wave(which, threads, select(wave));
-            window.publish();
+        try {
+            for (std::size_t wave = 0; wave < ingest_waves && window.acquire(wave); ++wave) {
+                admitted[wave] = clock_type::now();
+                read_wave(which, threads, select(wave));
+                window.publish();
+            }
+        } catch (...) {
+            window.abort(std::current_exception());
         }
     });
-    for (std::size_t wave = 0; wave < ingest_waves; ++wave) {
-        window.await_wave(wave);
-        auto slice = std::span(outputs).subspan(wave * wave_files, wave_files);
-        digest_wave(which, threads, select(wave), std::span<std::optional<std::uint64_t>, wave_files>(slice));
-        latency.insert(latency.end(), wave_files, nanoseconds(start) / 1e6);
-        window.consume();
+    try {
+        for (std::size_t wave = 0; wave < ingest_waves && window.await_wave(wave); ++wave) {
+            auto slice = std::span(outputs).subspan(wave * wave_files, wave_files);
+            digest_wave(which, threads, select(wave), std::span<std::optional<std::uint64_t>, wave_files>(slice));
+            latency.push_back(nanoseconds(admitted[wave]) / 1e6);
+            window.consume();
+        }
+    } catch (...) {
+        window.abort(std::current_exception());
     }
     producer.join();
+    window.rethrow_failure();
     const auto elapsed = nanoseconds(start);
     std::size_t succeeded = 0;
     for (std::size_t i = 0; i < outputs.size(); ++i) {
@@ -581,8 +601,8 @@ measurement isolated_ingest(engine which, unsigned threads) {
             ++succeeded;
         }
     }
-    check(window.peak() > 0 && window.peak() <= ingest_window::capacity);
-    return {elapsed / 1e6, percentile(std::move(latency), .95), succeeded, ingest_files,
+    check(window.peak() > 0 && window.peak() <= buffers.size());
+    return {elapsed / 1e6, percentile(std::move(latency), .95), succeeded, ingest_waves,
             window.stalls(), window.peak()};
 }
 
