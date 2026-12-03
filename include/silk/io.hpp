@@ -116,10 +116,6 @@ struct exchange_await {
             request.deadline = handle.promise().deadline;
             request.socket = true;
             request.following = &following;
-            if (auto outcome = detail::try_exchange(request)) {
-                request.value = *outcome;
-                return handle;
-            }
             if (reactor.enqueue(request)) return std::noop_coroutine();
             return handle;
         }

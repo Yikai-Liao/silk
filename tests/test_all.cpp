@@ -197,6 +197,13 @@ silk::flow<> compact_timer(bool expire, std::atomic<unsigned>& reached) {
     reached.fetch_add(1, std::memory_order_relaxed);
 }
 
+silk::flow<> send_in_two_parts(silk::native_handle socket, std::span<std::byte> data) {
+    (void)co_await silk::io::write_all(socket, data.first(1));
+    co_await silk::co::sleep_for(5ms);
+    (void)co_await silk::io::write_all(socket, data.last(1));
+    (void)co_await silk::io::read_exact(socket, data);
+}
+
 void batched_paths() {
     std::atomic<unsigned> reached{0};
     auto task = [&](std::size_t i) {
@@ -219,6 +226,11 @@ void batched_paths() {
         silk::io::read_then_write({pair.fd[0]}, server_data, server_data).timeout(1s),
         silk::io::write_then_read({pair.fd[1]}, client_data, client_data).timeout(1s));
     CHECK(echo && received && client_data[0] == std::byte{9} && client_data[1] == std::byte{13});
+
+    auto [assembled, returned] = silk::all(
+        silk::io::read_then_write({pair.fd[0]}, server_data, server_data).timeout(1s),
+        send_in_two_parts(pair.fd[1], client_data).timeout(1s));
+    CHECK(assembled && returned && server_data == client_data);
 
     auto send_only = silk::run(silk::io::write_then_read({pair.fd[1]}, client_data, client_data).timeout(3ms));
     CHECK(!send_only && send_only.error().kind == silk::fault_kind::timed_out);
