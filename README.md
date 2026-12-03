@@ -26,6 +26,8 @@ silk::flow<> read_message(silk::native_handle fd) {
 
 `silk::run` 等待协议并返回 `result`。普通 `co_await` 自动传播 `silk::error`，`attempt` 返回可局部检查的 `result`。`io::read` 与 `io::write` 可以短传输，`read_exact` 和 `write_all` 重试直至完成。描述符和借用的缓冲区应存活到调用返回。POSIX 的通用就绪回退应使用非阻塞流描述符。Windows 文件句柄应以 `FILE_FLAG_OVERLAPPED` 打开。交给 Silk 的 Windows 描述符须由 Silk 独占其 IOCP 关联。
 
+`io::socket_ref{fd}` 让原生后端直接使用 socket 操作。`io::read_then_write` 和 `io::write_then_read` 将两段完整传输作为一个可加截止时间的 `flow<>`。已有协议内可用 `co::read_then_write` 或 `co::write_then_read` 复用当前帧，并检查返回的 `result<>`。`co::compute(fn)` 将 CPU 工作交给同一执行器，完成后恢复原协议。
+
 通过 `SILK_ISOLATED_KERNEL(kernel)` 将可跨执行映像定位的内核注册一次。应用在 `main` 入口执行 `if (auto code = silk::worker_main(argc, argv)) return *code;`。随后调用 `silk::par(shards).isolated<&kernel>().collect()`。内核接收值类型参数，例如 `silk::shm_span<const float>`。其拥有者 `shm_buffer` 应保留至所有分片完成。自定义共享内存结构须显式通过 `enable_shm_type<T>` 准入，并保证字段不包含进程本地地址。
 
 ## 构建与复现
@@ -42,10 +44,12 @@ ctest --test-dir build/cmake --output-on-failure
 
 ```bash
 scripts/build-bench.sh
-scripts/bench.py
+scripts/bench.py --out artifacts/optimization/benchmarks
+python3 scripts/verify-bench.py artifacts/optimization/benchmarks
 ```
 
 - [实现边界与架构审计](docs/api-audit.md)
 - [门禁记录](docs/validation.md)
 - [图表与实测报告](docs/report.md)
 - [原始样本](artifacts/benchmarks/samples.csv)
+- [十种负载的优化实测与图表](docs/performance.md)

@@ -1,0 +1,124 @@
++zsh:3> g++ '-std=c++20' -O1 -pthread -fopenmp -Iinclude -Ibuild/deps/taskflow-3.10.0 build/optimization/check-window.cpp -o build/optimization/check-window -ltbb
+In file included from build/optimization/check-window.cpp:1:
+build/optimization/../../benchmarks/cpp/scenarios.cpp: In instantiation of ‘typename Stream::task<void> {anonymous}::rpc_server(Stream, rpc_work*, std::size_t) [with Stream = silk_stream; typename Stream::task<void> = silk::flow<>; std::size_t = long unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:363:37:   required from here
+  363 |             return side ? rpc_server(stream, &work, link) : rpc_client(stream, &work, link);
+      |                           ~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:316:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::silk_stream {anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::stream’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+  316 | }
+      | ^
+build/optimization/../../benchmarks/cpp/scenarios.cpp:316:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::rpc_work* {anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::work’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+build/optimization/../../benchmarks/cpp/scenarios.cpp:316:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘silk::detail::compute_await<{anonymous}::rpc_server<silk_stream>(silk_stream, rpc_work*, std::size_t)::<lambda()> > {anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::Aw4_4_12’ whose type has internal linkage [-Wsubobject-linkage]
+build/optimization/../../benchmarks/cpp/scenarios.cpp:316:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::rpc_server<silk_stream>(silk_stream, rpc_work*, std::size_t)::<lambda()> {anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::T002_4_12’ whose type has no linkage [-Wsubobject-linkage]
+build/optimization/../../benchmarks/cpp/scenarios.cpp: In instantiation of ‘typename Stream::task<void> {anonymous}::rpc_client(Stream, rpc_work*, std::size_t) [with Stream = silk_stream; typename Stream::task<void> = silk::flow<>; std::size_t = long unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:363:71:   required from here
+  363 |             return side ? rpc_server(stream, &work, link) : rpc_client(stream, &work, link);
+      |                                                             ~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:353:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::silk_stream {anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::stream’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+  353 | }
+      | ^
+build/optimization/../../benchmarks/cpp/scenarios.cpp:353:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::rpc_work* {anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11silk_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::work’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+In file included from include/silk/silk.hpp:7,
+                 from build/optimization/../../benchmarks/cpp/scenarios.cpp:1:
+include/silk/pipeline.hpp: In instantiation of ‘silk::flow<> silk::detail::lanes(Fn&, std::size_t, std::size_t) [with Fn = {anonymous}::fragmented_rpc(engine, unsigned int)::<lambda(std::size_t)>; std::size_t = long unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:366:44:   required from here
+  366 |         check(silk::run(silk::detail::lanes(endpoint, rpc_links * 2, 2)).has_value());
+      |                         ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+include/silk/pipeline.hpp:158:1: warning: ‘silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L14fragmented_rpcE6enginejEUlmE_EENS_4flowIvEERT_mm.Frame’ has a field ‘silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L14fragmented_rpcE6enginejEUlmE_EENS_4flowIvEERT_mm.Frame::fn’ whose type depends on the type ‘{anonymous}::fragmented_rpc(engine, unsigned int)::<lambda(std::size_t)>’ which has no linkage [-Wsubobject-linkage]
+  158 | }
+      | ^
+include/silk/pipeline.hpp:158:1: warning: ‘silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L14fragmented_rpcE6enginejEUlmE_EENS_4flowIvEERT_mm.Frame’ has a field ‘silk::detail::start_lanes<{anonymous}::fragmented_rpc(engine, unsigned int)::<lambda(std::size_t)> > silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L14fragmented_rpcE6enginejEUlmE_EENS_4flowIvEERT_mm.Frame::Aw0_2_3’ whose type has internal linkage [-Wsubobject-linkage]
+build/optimization/../../benchmarks/cpp/scenarios.cpp: In instantiation of ‘typename Stream::task<void> {anonymous}::rpc_client(Stream, rpc_work*, std::size_t) [with Stream = asio_stream; typename Stream::task<void> = boost::asio::awaitable<void, boost::asio::any_io_executor>; std::size_t = long unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:378:47:   required from here
+  378 |             asio::co_spawn(context, rpc_client(std::move(client), &work, link), completed);
+      |                                     ~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:353:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::asio_stream {anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::stream’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+  353 | }
+      | ^
+build/optimization/../../benchmarks/cpp/scenarios.cpp:353:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::rpc_work* {anonymous}::_ZN12_GLOBAL__N_1L10rpc_clientINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::work’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+build/optimization/../../benchmarks/cpp/scenarios.cpp: In instantiation of ‘typename Stream::task<void> {anonymous}::rpc_server(Stream, rpc_work*, std::size_t) [with Stream = asio_stream; typename Stream::task<void> = boost::asio::awaitable<void, boost::asio::any_io_executor>; std::size_t = long unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:379:47:   required from here
+  379 |             asio::co_spawn(context, rpc_server(std::move(server), &work, link), completed);
+      |                                     ~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:316:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::asio_stream {anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::stream’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+  316 | }
+      | ^
+build/optimization/../../benchmarks/cpp/scenarios.cpp:316:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::rpc_work* {anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::work’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+build/optimization/../../benchmarks/cpp/scenarios.cpp:316:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame’ has a field ‘{anonymous}::rpc_server<asio_stream>(asio_stream, rpc_work*, std::size_t)::<lambda()> {anonymous}::_ZN12_GLOBAL__N_1L10rpc_serverINS_11asio_streamEEENT_4taskIvEES2_PNS_8rpc_workEm.Frame::T003_4_12’ whose type has no linkage [-Wsubobject-linkage]
+include/silk/pipeline.hpp: In instantiation of ‘silk::flow<> silk::detail::lanes(Fn&, std::size_t, std::size_t) [with Fn = {anonymous}::read_wave(engine, unsigned int, ingest_wave)::<lambda(std::size_t)>; std::size_t = long unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:468:44:   required from here
+  468 |         check(silk::run(silk::detail::lanes(fetch, wave_files)).has_value());
+      |                         ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~
+include/silk/pipeline.hpp:158:1: warning: ‘silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L9read_waveE6enginejNS2_11ingest_waveEEUlmE_EENS_4flowIvEERT_mm.Frame’ has a field ‘silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L9read_waveE6enginejNS2_11ingest_waveEEUlmE_EENS_4flowIvEERT_mm.Frame::fn’ whose type depends on the type ‘{anonymous}::read_wave(engine, unsigned int, ingest_wave)::<lambda(std::size_t)>’ which has no linkage [-Wsubobject-linkage]
+  158 | }
+      | ^
+include/silk/pipeline.hpp:158:1: warning: ‘silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L9read_waveE6enginejNS2_11ingest_waveEEUlmE_EENS_4flowIvEERT_mm.Frame’ has a field ‘silk::detail::start_lanes<{anonymous}::read_wave(engine, unsigned int, ingest_wave)::<lambda(std::size_t)> > silk::detail::_ZN4silk6detail5lanesIZN12_GLOBAL__N_1L9read_waveE6enginejNS2_11ingest_waveEEUlmE_EENS_4flowIvEERT_mm.Frame::Aw0_2_3’ whose type has internal linkage [-Wsubobject-linkage]
+build/optimization/../../benchmarks/cpp/scenarios.cpp: In instantiation of ‘typename Stream::task<void> {anonymous}::rpc_send(Stream&, uint32_t, std::span<std::byte>, bool) [with Stream = silk_stream; typename Stream::task<void> = silk::flow<>; uint32_t = unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:337:26:   required from ‘typename Stream::task<void> {anonymous}::rpc_client(Stream, rpc_work*, std::size_t) [with Stream = silk_stream; typename Stream::task<void> = silk::flow<>; std::size_t = long unsigned int]’
+  337 |         co_await rpc_send(stream, static_cast<std::uint32_t>(link * rpc_turns), body, true);
+      |                  ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:363:71:   required from here
+  363 |             return side ? rpc_server(stream, &work, link) : rpc_client(stream, &work, link);
+      |                                                             ~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:281:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L8rpc_sendINS_11silk_streamEEENT_4taskIvEERS2_jSt4spanISt4byteLm18446744073709551615EEb.Frame’ has a field ‘{anonymous}::silk_stream& {anonymous}::_ZN12_GLOBAL__N_1L8rpc_sendINS_11silk_streamEEENT_4taskIvEERS2_jSt4spanISt4byteLm18446744073709551615EEb.Frame::stream’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+  281 | }
+      | ^
+build/optimization/../../benchmarks/cpp/scenarios.cpp: In instantiation of ‘typename Stream::task<void> {anonymous}::rpc_send(Stream&, uint32_t, std::span<std::byte>, bool) [with Stream = asio_stream; typename Stream::task<void> = boost::asio::awaitable<void, boost::asio::any_io_executor>; uint32_t = unsigned int]’:
+build/optimization/../../benchmarks/cpp/scenarios.cpp:337:26:   required from ‘typename Stream::task<void> {anonymous}::rpc_client(Stream, rpc_work*, std::size_t) [with Stream = asio_stream; typename Stream::task<void> = boost::asio::awaitable<void, boost::asio::any_io_executor>; std::size_t = long unsigned int]’
+  337 |         co_await rpc_send(stream, static_cast<std::uint32_t>(link * rpc_turns), body, true);
+      |                  ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:378:47:   required from here
+  378 |             asio::co_spawn(context, rpc_client(std::move(client), &work, link), completed);
+      |                                     ~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/optimization/../../benchmarks/cpp/scenarios.cpp:281:1: warning: ‘{anonymous}::_ZN12_GLOBAL__N_1L8rpc_sendINS_11asio_streamEEENT_4taskIvEERS2_jSt4spanISt4byteLm18446744073709551615EEb.Frame’ has a field ‘{anonymous}::asio_stream& {anonymous}::_ZN12_GLOBAL__N_1L8rpc_sendINS_11asio_streamEEENT_4taskIvEERS2_jSt4spanISt4byteLm18446744073709551615EEb.Frame::stream’ whose type uses the anonymous namespace [-Wsubobject-linkage]
+  281 | }
+      | ^
++zsh:4> timeout -k 2s 30s build/optimization/check-window
+PASS: admission and publication waits wake on either stage's failure
+
+W10 failure injection source
+#include "../../benchmarks/cpp/scenarios.cpp"
+
+#include <latch>
+#include <stdexcept>
+#include <string_view>
+
+int main() {
+    {
+        ingest_window window(1);
+        check(window.acquire(0));
+        std::latch entered(1);
+        std::jthread producer([&] {
+            entered.count_down();
+            check(!window.acquire(1));
+        });
+        entered.wait();
+        window.abort(std::make_exception_ptr(std::runtime_error("consumer failed")));
+        producer.join();
+        try {
+            window.rethrow_failure();
+            std::abort();
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "consumer failed");
+        }
+    }
+    {
+        ingest_window window(1);
+        std::latch entered(1);
+        std::jthread consumer([&] {
+            entered.count_down();
+            check(!window.await_wave(0));
+        });
+        entered.wait();
+        window.abort(std::make_exception_ptr(std::runtime_error("producer failed")));
+        window.abort(std::make_exception_ptr(std::runtime_error("later failure")));
+        consumer.join();
+        try {
+            window.rethrow_failure();
+            std::abort();
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "producer failed");
+        }
+    }
+    std::puts("PASS: admission and publication waits wake on either stage's failure");
+}

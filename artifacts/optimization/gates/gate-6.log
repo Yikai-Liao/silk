@@ -1,0 +1,7 @@
+
+Gate 6
++ case "$gate" in
++ x86_64-w64-mingw32-g++-posix -std=c++20 -pthread -Iinclude tests/test_all.cpp -Ibuild/hwy-bookworm -O2 -Wall -Wextra -Werror -static -o build/gates/06-windows.exe -lws2_32 -lpsapi -lsynchronization
++ file build/gates/06-windows.exe
+build/gates/06-windows.exe: PE32+ executable (console) x86-64, for MS Windows, 19 sections
+gate 6 exit 0

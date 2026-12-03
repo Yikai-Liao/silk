@@ -1,0 +1,4 @@
+- **吞吐落后的一个常见原因**：两端落在不同核上，每批读写较小时频繁触发 `io_uring_enter` 系统调用与跨核 skb/完成信号抖动，外加无条件挂起/恢复协程（或绕过对称转移把 continuation 重新入队），把单字节摊销成本拉高。
+- **A/B 对照测量**：固定核心绑定与消息大小，对比 **A（逐次立即 `io_uring_submit` 且每次 I/O 无条件挂起并入队恢复）** 与 **B（每轮事件循环批量收割 CQE + 对称转移直调 continuation，并在循环末尾统一 `submit_and_wait` / 启用 `COOP_TASKRUN` + `SINGLE_ISSUER`）**，同时观测吞吐（MB/s 或 msg/s）与 `perf` 下的每次操作 syscall 数和上下文切换。
+- **简洁的取消边界**：将取消限制在 `co_await` 挂起点——awaiter 提交 SQE 前检查 `std::stop_token`（已取消则直接完成并返回 `ECANCELED`）；挂起期间若触发 stop callback，仅向当前核 ring 投递一条指向该 SQE `user_data` 的 `IORING_OP_ASYNC_CANCEL`，绝不直接销毁协程帧，统一等原操作 CQE 回来后再由原 continuation 恢复并按结果走退出清理。
+- **优于 ping-pong 的真实基准**：实现**带窗口上限的流水线 RPC 负载（in-flight window，如单连接并发 32～128 个请求、混合 64B 小包与 4KB～16KB 分帧负载、含乱序响应或偶发超时取消）**，能同时压出 SQE 批处理效率、协程帧生命周期开销、粘包/拆包缓冲与背压水位控制，而不会像 ping-pong 那样只测出串行单跳延迟。

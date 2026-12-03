@@ -1,0 +1,6 @@
++ python3 scripts/amalgamate.py
++ sed '1s@<silk/silk.hpp>@"silk.hpp"@' tests/test_all.cpp
++ g++ -std=c++26 -O2 -march=native -Wall -Wextra -Werror -pthread -I. build/optimization/single-header.cpp -o build/optimization/test-single-header
++ timeout -k 2s 30s ./build/optimization/test-single-header 8
+PASS test_all backend=io_uring workers=8 hwy=AVX3_DL
++ git diff --check
