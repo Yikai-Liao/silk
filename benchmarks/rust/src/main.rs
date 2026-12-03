@@ -97,7 +97,7 @@ async fn memory() -> ! {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    println!("{:.12},0,{COUNT},{COUNT}", (rss() - before) as f64 / COUNT as f64);
+    println!("{:.12},0,{COUNT},{COUNT},0,0", (rss() - before) as f64 / COUNT as f64);
     std::process::exit(0);
 }
 
@@ -200,7 +200,7 @@ fn main() {
                 let (a, b, c) = cpu(workload);
                 (a, b, c, 0)
             };
-            println!("{a:.12},{b:.12},{c},{observations}");
+            println!("{a:.12},{b:.12},{c},{observations},0,0");
         }
         return;
     }
@@ -221,7 +221,7 @@ fn main() {
             } else {
                 networking(workload, bridge, rounds).await
             };
-            println!("{a:.12},{b:.12},{c},{observed}");
+            println!("{a:.12},{b:.12},{c},{observed},0,0");
         }
     });
 }

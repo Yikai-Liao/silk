@@ -325,6 +325,6 @@ func main() {
 		} else {
 			sample = networking(workload, hashCount)
 		}
-		fmt.Printf("%.12f,%.12f,%d,%d\n", sample.primary, sample.secondary, sample.checksum, sample.observations)
+		fmt.Printf("%.12f,%.12f,%d,%d,0,0\n", sample.primary, sample.secondary, sample.checksum, sample.observations)
 	}
 }

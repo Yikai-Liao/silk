@@ -21,7 +21,7 @@ const (
 	rpcTurns     = 64
 	rpcProbes    = 8
 	rpcBroken    = 4
-	rpcCredits   = 4
+	rpcCredits   = 8
 	maxPayload   = 8192
 )
 
@@ -187,7 +187,7 @@ func sendRequest(conn *net.TCPConn, id uint32, buffer []byte, truncated bool) {
 	}
 }
 
-func rpcServe(conn *net.TCPConn, link int, rejected *atomic.Int64) {
+func (run *rpcRun) serve(conn *net.TCPConn, link int) {
 	defer conn.Close()
 	var word [4]byte
 	if link >= rpcStreams && link < rpcStreams+rpcProbes {
@@ -209,7 +209,8 @@ func rpcServe(conn *net.TCPConn, link int, rejected *atomic.Int64) {
 		_, err = io.ReadFull(conn, buffer[:size])
 		if link >= rpcStreams+rpcProbes {
 			require(i == 0 && errors.Is(err, io.ErrUnexpectedEOF))
-			rejected.Add(1)
+			run.rejected.Add(1)
+			run.finish()
 			return
 		}
 		check(err)
@@ -232,7 +233,7 @@ func (run *rpcRun) client(conn *net.TCPConn, link int) {
 	if link >= rpcStreams && link < rpcStreams+rpcProbes {
 		var word [4]byte
 		for i := 0; i < rpcTurns; i++ {
-			release := run.started.Add(time.Duration(i+1) * time.Millisecond)
+			release := run.started.Add(time.Duration(i) * time.Millisecond)
 			time.Sleep(time.Until(release))
 			binary.BigEndian.PutUint32(word[:], uint32(i))
 			writeAll(conn, word[:])
@@ -260,7 +261,11 @@ func (run *rpcRun) client(conn *net.TCPConn, link int) {
 			require(binary.BigEndian.Uint32(word[:]) == run.expected[link*rpcTurns+i])
 		}
 	}
-	if run.finished.Add(1) == rpcStreams {
+	run.finish()
+}
+
+func (run *rpcRun) finish() {
+	if run.finished.Add(1) == rpcStreams+rpcBroken {
 		run.elapsed = time.Since(run.started)
 	}
 }
@@ -297,7 +302,7 @@ func fragmentedRPC() measurement {
 		tasks.Add(2)
 		go func() {
 			defer tasks.Done()
-			rpcServe(pair[1], link, &run.rejected)
+			run.serve(pair[1], link)
 		}()
 		go func() {
 			defer tasks.Done()
@@ -305,8 +310,8 @@ func fragmentedRPC() measurement {
 		}()
 	}
 	tasks.Wait()
-	require(run.finished.Load() == rpcStreams && run.rejected.Load() == rpcBroken)
-	ticks := min(rpcTurns, int((run.elapsed-1)/time.Millisecond))
+	require(run.finished.Load() == rpcStreams+rpcBroken && run.rejected.Load() == rpcBroken)
+	ticks := min(rpcTurns, int((run.elapsed+time.Millisecond-1)/time.Millisecond))
 	var observations []float64
 	for _, row := range run.probes {
 		observations = append(observations, row[:ticks]...)

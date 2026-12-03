@@ -78,15 +78,20 @@ def write_summary(directory):
     with (directory / "summary.csv").open("w", newline="") as handle:
         output = csv.writer(handle)
         output.writerow(["workload", "engine", "n", "primary_median", "primary_p95",
-                         "secondary_median", "secondary_p95", "checksum_min", "checksum_max"])
+                         "secondary_median", "secondary_p95", "checksum_min", "checksum_max",
+                         "observations_min", "observations_max", "credit_stalls_median", "peak_in_flight_max"])
         for (workload, engine), rows in grouped.items():
             primary = [float(row["primary"]) for row in rows]
             secondary = [float(row["secondary"]) for row in rows]
             check = [int(row["checksum"]) for row in rows]
+            observations = [int(row["observations"]) for row in rows]
+            stalls = [int(row["credit_stalls"]) for row in rows]
+            peak = [int(row["peak_in_flight"]) for row in rows]
             output.writerow([workload, engine, len(rows),
                              statistics.median(primary), percentile(primary, .95),
                              statistics.median(secondary), percentile(secondary, .95),
-                             min(check), max(check)])
+                             min(check), max(check), min(observations), max(observations),
+                             statistics.median(stalls), max(peak)])
 
 
 def batches(workload, engines, warmups, samples):
@@ -127,7 +132,8 @@ def run(args):
             print(f"CPU governor: {governor.read_text().strip()}", file=metadata)
     with (directory / "run.log").open("w") as log, (directory / "samples.csv").open("w", newline="") as raw:
         writer = csv.writer(raw)
-        writer.writerow(["workload", "engine", "phase", "index", "primary", "secondary", "checksum", "observations"])
+        writer.writerow(["workload", "engine", "phase", "index", "primary", "secondary", "checksum", "observations",
+                         "credit_stalls", "peak_in_flight"])
         verified = {}
         for workload in workloads:
             engines = tuple(engine for engine in ROWS[workload] if not args.engines or engine in args.engines)
@@ -147,10 +153,10 @@ def run(args):
                 if len(samples) != count:
                     raise RuntimeError(f"{engine} W{workload} emitted {len(samples)} rows, expected {count}")
                 for offset, sample in enumerate(samples, start):
-                    a, b, checksum, observations = sample.split(",")
+                    a, b, checksum, observations, stalls, peak = sample.split(",")
                     if not all(math.isfinite(float(value)) for value in (a, b)) or float(a) < 0:
                         raise RuntimeError(f"invalid measured values: {sample}")
-                    checksum, observations = int(checksum), int(observations)
+                    checksum, observations, stalls, peak = map(int, (checksum, observations, stalls, peak))
                     if workload in EXPECTED and checksum != EXPECTED[workload]:
                         raise RuntimeError(f"invalid completion count: {sample}")
                     if workload == 2 and not 3145725 <= checksum <= 3145729:
@@ -162,9 +168,11 @@ def run(args):
                             (workload == 5 and not 0 < observations <= 8 * 128) or
                             (workload == 9 and (not 0 < observations <= 8 * 64 or observations % 8))):
                         raise RuntimeError(f"missing or invalid observations: {sample}")
+                    if workload == 10 and not (0 <= stalls <= 6 and 0 < peak <= 2):
+                        raise RuntimeError(f"invalid pipeline credits: {sample}")
                     phase = "warmup" if offset < args.warmups else "sample"
                     index = offset + 1 if phase == "warmup" else offset - args.warmups + 1
-                    writer.writerow([workload, engine, phase, index, a, b, checksum, observations])
+                    writer.writerow([workload, engine, phase, index, a, b, checksum, observations, stalls, peak])
                 raw.flush()
                 if start + count == args.warmups + args.samples:
                     print(f"W{workload} {engine:12} {args.warmups} warmups, {args.samples} samples", flush=True)

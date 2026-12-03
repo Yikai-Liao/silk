@@ -538,7 +538,7 @@ static std::int64_t rss() {
         }
         std::this_thread::sleep_for(100ms);
         std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
-                  << ",0," << count << ',' << count << std::endl;
+                  << ",0," << count << ',' << count << ",0,0" << std::endl;
         std::_Exit(0);
     }
     if (which == engine::silk) {
@@ -568,12 +568,12 @@ static std::int64_t rss() {
         registered.wait();
         std::this_thread::sleep_for(100ms);
         std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
-                  << ",0," << count << ',' << count << std::endl;
+                  << ",0," << count << ',' << count << ",0,0" << std::endl;
         std::_Exit(0);
     }
     std::this_thread::sleep_for(100ms);
     std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
-              << ",0," << count << ',' << count << std::endl;
+              << ",0," << count << ',' << count << ",0,0" << std::endl;
     std::_Exit(0);
 }
 
@@ -625,6 +625,7 @@ int main(int argc, char** argv) {
             w <= 5 ? networking(w, which, threads, hash_count) :
             w == 6 ? isolated(which, threads) : run_scenario(w, which, threads, taskflow.get());
         std::cout << std::setprecision(12) << sample.primary << ',' << sample.secondary << ','
-                  << sample.checksum << ',' << sample.observations << std::endl;
+                  << sample.checksum << ',' << sample.observations << ',' << sample.credit_stalls << ','
+                  << sample.peak_in_flight << std::endl;
     }
 }

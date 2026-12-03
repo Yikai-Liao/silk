@@ -90,7 +90,7 @@ const RPC_STREAMS: usize = 64;
 const RPC_TURNS: usize = 64;
 const HEARTBEATS: usize = 8;
 const BROKEN_STREAMS: usize = 4;
-const CREDITS: usize = 4;
+const CREDITS: usize = 8;
 const MAX_PAYLOAD: usize = 8192;
 
 fn payload_length(id: u32) -> usize {
@@ -140,14 +140,28 @@ async fn send(stream: &mut TcpStream, id: u32, scratch: &mut [u8], truncated: bo
     }
 }
 
-async fn serve(mut stream: TcpStream, link: usize, bridge: bool) -> bool {
+fn finish(finished: &AtomicUsize, start: Instant) -> f64 {
+    if finished.fetch_add(1, Ordering::Relaxed) + 1 == RPC_STREAMS + BROKEN_STREAMS {
+        start.elapsed().as_secs_f64()
+    } else {
+        0.0
+    }
+}
+
+async fn serve(
+    mut stream: TcpStream,
+    link: usize,
+    bridge: bool,
+    finished: Arc<AtomicUsize>,
+    start: Instant,
+) -> (bool, f64) {
     if (RPC_STREAMS..RPC_STREAMS + HEARTBEATS).contains(&link) {
         for _ in 0..RPC_TURNS {
             let mut word = [0; 4];
             stream.read_exact(&mut word).await.unwrap();
             stream.write_all(&word).await.unwrap();
         }
-        return false;
+        return (false, 0.0);
     }
     let mut buffer = vec![0; MAX_PAYLOAD];
     for i in 0..RPC_TURNS {
@@ -161,7 +175,7 @@ async fn serve(mut stream: TcpStream, link: usize, bridge: bool) -> bool {
         if link >= RPC_STREAMS + HEARTBEATS {
             assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
             assert_eq!(i, 0);
-            return true;
+            return (true, finish(&finished, start));
         }
         read.unwrap();
         let tag = if bridge {
@@ -179,7 +193,7 @@ async fn serve(mut stream: TcpStream, link: usize, bridge: bool) -> bool {
         };
         stream.write_all(&tag.to_be_bytes()).await.unwrap();
     }
-    false
+    (false, 0.0)
 }
 
 async fn client(
@@ -192,7 +206,7 @@ async fn client(
     if (RPC_STREAMS..RPC_STREAMS + HEARTBEATS).contains(&link) {
         let mut latency = Vec::with_capacity(RPC_TURNS);
         for i in 0..RPC_TURNS {
-            let release = start + Duration::from_millis(i as u64 + 1);
+            let release = start + Duration::from_millis(i as u64);
             tokio::time::sleep_until(release.into()).await;
             let mut word = (i as u32).to_be_bytes();
             stream.write_all(&word).await.unwrap();
@@ -224,15 +238,7 @@ async fn client(
             assert_eq!(u32::from_be_bytes(word), expected[link * RPC_TURNS + i]);
         }
     }
-    let last = finished.fetch_add(1, Ordering::Relaxed) + 1 == RPC_STREAMS;
-    (
-        if last {
-            start.elapsed().as_secs_f64()
-        } else {
-            0.0
-        },
-        Vec::new(),
-    )
+    (finish(&finished, start), Vec::new())
 }
 
 pub(super) async fn fragmented_rpc(bridge: bool) -> (f64, f64, u64, usize) {
@@ -268,7 +274,13 @@ pub(super) async fn fragmented_rpc(bridge: bool) -> (f64, f64, u64, usize) {
             expected.clone(),
             finished.clone(),
         )));
-        servers.push(tokio::spawn(serve(right, link, bridge)));
+        servers.push(tokio::spawn(serve(
+            right,
+            link,
+            bridge,
+            finished.clone(),
+            start,
+        )));
     }
     let mut elapsed = 0.0f64;
     let mut latency = Vec::new();
@@ -281,11 +293,16 @@ pub(super) async fn fragmented_rpc(bridge: bool) -> (f64, f64, u64, usize) {
     }
     let mut rejected = 0;
     for task in servers {
-        rejected += usize::from(task.await.unwrap());
+        let (failed, duration) = task.await.unwrap();
+        rejected += usize::from(failed);
+        elapsed = elapsed.max(duration);
     }
     assert_eq!(rejected, BROKEN_STREAMS);
-    assert_eq!(finished.load(Ordering::Relaxed), RPC_STREAMS);
-    let ticks = RPC_TURNS.min(((elapsed * 1000.0).ceil() as usize).saturating_sub(1));
+    assert_eq!(
+        finished.load(Ordering::Relaxed),
+        RPC_STREAMS + BROKEN_STREAMS
+    );
+    let ticks = RPC_TURNS.min((elapsed * 1000.0).ceil() as usize);
     let mut observations: Vec<f64> = latency
         .into_iter()
         .flat_map(|row| row.into_iter().take(ticks))

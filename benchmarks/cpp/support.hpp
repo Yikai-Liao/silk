@@ -11,12 +11,15 @@
 #include <optional>
 #include <source_location>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <climits>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -31,6 +34,8 @@ struct measurement {
     double secondary = 0;
     std::uint64_t checksum = 0;
     std::size_t observations = 0;
+    std::size_t credit_stalls = 0;
+    std::size_t peak_in_flight = 0;
 };
 
 inline void check(bool condition, std::source_location where = std::source_location::current()) {
@@ -78,21 +83,32 @@ inline bool pipe_copy(int fd, std::span<std::byte> bytes, bool writing) {
 template<class T, class Kernel>
 auto fork_worker(std::span<T> input, std::span<T> scratch, const Kernel& kernel) {
     using value_type = decltype(kernel(std::span<const T>{}));
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_copyable_v<value_type>);
     int to_child[2];
     int from_child[2];
     check(scratch.size() >= input.size());
     scratch = scratch.first(input.size());
     check(::pipe2(to_child, O_CLOEXEC) == 0 && ::pipe2(from_child, O_CLOEXEC) == 0);
+    static const auto fd_limit = ::sysconf(_SC_OPEN_MAX);
     const auto child = ::fork();
     check(child >= 0);
     if (child == 0) {
-        ::close(to_child[1]);
-        ::close(from_child[0]);
+        const auto in = ::fcntl(to_child[0], F_DUPFD_CLOEXEC, 5);
+        const auto out = ::fcntl(from_child[1], F_DUPFD_CLOEXEC, 5);
+        if (in < 0 || out < 0 || ::dup2(in, 3) < 0 || ::dup2(out, 4) < 0) _exit(127);
+        // fork alone retains other lanes' pipe ends. Close them before
+        // computing so a peer crash produces EOF without unrelated delay.
+#if defined(SYS_close_range)
+        if (::syscall(SYS_close_range, 5u, UINT_MAX, 0u) != 0)
+#endif
+        {
+            for (int fd = 5; fd < fd_limit; ++fd) ::close(fd);
+        }
         const struct rlimit limit{0, 0};
         if (::setrlimit(RLIMIT_CORE, &limit) != 0 || ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) _exit(127);
-        if (!pipe_copy(to_child[0], std::as_writable_bytes(scratch), false)) _exit(127);
+        if (!pipe_copy(3, std::as_writable_bytes(scratch), false)) _exit(127);
         auto value = kernel(std::span<const T>(scratch));
-        const auto written = pipe_copy(from_child[1], std::as_writable_bytes(std::span{&value, 1u}), true);
+        const auto written = pipe_copy(4, std::as_writable_bytes(std::span{&value, 1u}), true);
         _exit(written ? 0 : 127);
     }
     ::close(to_child[0]);
