@@ -1749,20 +1749,6 @@ inline std::optional<result<std::size_t>> advance_exchange(io_request& request, 
     return std::nullopt;
 }
 
-inline std::optional<result<std::size_t>> try_exchange(io_request& request) {
-    for (;;) {
-        if (deadline_elapsed(request.deadline)) return error{fault_kind::timed_out};
-        const auto count = socket_transfer(request, request.fd);
-        if (count >= 0) {
-            if (auto value = advance_exchange(request, static_cast<std::size_t>(count))) return value;
-            continue;
-        }
-        const auto status = static_cast<int>(-count);
-        if (status != EAGAIN && status != EWOULDBLOCK) return error{fault_kind::io_error, status};
-        request.socket_would_block = true;
-        return std::nullopt;
-    }
-}
 #endif
 
 class reactor {
@@ -2090,12 +2076,8 @@ class reactor {
                 retire(request, *value);
                 return;
             }
-            if (auto value = try_exchange(request)) {
-                retire(request, *value);
-                return;
-            }
-            // The SQ can be full during CQ iteration. Restage only after
-            // publishing the consumed CQEs, and before expiring deadlines.
+            // Restage short transfers and the second phase as a batch
+            // after publishing the consumed CQEs.
             request.next = restages_;
             restages_ = &request;
             restages_pending_.store(true, std::memory_order_relaxed);
@@ -2508,10 +2490,6 @@ struct exchange_await {
             request.deadline = handle.promise().deadline;
             request.socket = true;
             request.following = &following;
-            if (auto outcome = detail::try_exchange(request)) {
-                request.value = *outcome;
-                return handle;
-            }
             if (reactor.enqueue(request)) return std::noop_coroutine();
             return handle;
         }
