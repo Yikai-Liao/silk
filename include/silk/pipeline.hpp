@@ -120,34 +120,47 @@ void for_ranges(executor* pool, std::size_t first, std::size_t last,
 }
 
 template<class T, class Work>
-T sum_ranges(executor* pool, std::size_t first, std::size_t last,
-             std::size_t grain, const Work& work, bool force_split = false) {
-    if (!pool) return work(first, last);
-    if (last - first <= grain) {
-        auto result = work(first, last);
-        executor::heartbeat();
-        return result;
-    }
-    T earlier{};
-    if (!force_split) {
-        while (last - first > grain && !pool->has_idle_worker()) {
-            earlier = std::move(earlier) + work(first, first + grain);
-            first += grain;
-            executor::heartbeat();
-        }
-    }
-    if (last - first <= grain) {
-        auto result = std::move(earlier) + work(first, last);
-        executor::heartbeat();
-        return result;
-    }
+T sum_workers(executor& pool, std::size_t first, std::size_t last, const Work& work) {
+    if (last - first == 1) return work(first);
     const auto middle = first + (last - first) / 2;
     T left{};
     T right{};
-    pool->fork_join(
-        [&] { left = sum_ranges<T>(pool, first, middle, grain, work); },
-        [&] { right = sum_ranges<T>(pool, middle, last, grain, work); });
-    return std::move(earlier) + std::move(left) + std::move(right);
+    pool.fork_join(
+        [&] { left = sum_workers<T>(pool, first, middle, work); },
+        [&] { right = sum_workers<T>(pool, middle, last, work); });
+    return std::move(left) + std::move(right);
+}
+
+template<class T, class Work>
+T sum_ranges(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
+    if (!pool) return work(std::size_t(0), n);
+    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
+    std::atomic<std::size_t> next{0};
+    return sum_workers<T>(*pool, 0, workers, [&](std::size_t) {
+        T result{};
+        for (;;) {
+            const auto tile = next.fetch_add(1, std::memory_order_relaxed);
+            if (tile > (n - 1) / grain) break;
+            const auto first = tile * grain;
+            result = std::move(result) + work(first, first + std::min(grain, n - first));
+            executor::heartbeat();
+        }
+        return result;
+    });
+}
+
+template<class T, class Work>
+T sum_contiguous(executor* pool, std::size_t n, std::size_t grain, const Work& work) {
+    if (!pool) return work(std::size_t(0), n);
+    const auto workers = std::min<std::size_t>(pool->size(), 1 + (n - 1) / grain);
+    const auto width = n / workers;
+    const auto remainder = n % workers;
+    return sum_workers<T>(*pool, 0, workers, [&](std::size_t index) {
+        const auto first = index * width + std::min(index, remainder);
+        auto result = work(first, first + width + (index < remainder));
+        executor::heartbeat();
+        return result;
+    });
 }
 
 inline std::size_t grain_size() noexcept { return default_grain; }
@@ -158,43 +171,62 @@ inline executor* pool_for(std::size_t n, std::size_t grain) {
     return pool.size() > 1 ? &pool : nullptr;
 }
 
-struct lane_completion {
+struct lane_completion : flow_terminal {
     std::atomic<std::size_t> remaining;
+    std::coroutine_handle<> parent;
     std::mutex mutex;
     std::optional<error> failure;
-};
 
-template<class Fn>
-detached submit_lane(Fn* fn, std::size_t index, lane_completion* completion,
-                     std::coroutine_handle<> parent) {
-    auto outcome = co_await attempt((*fn)(index));
-    if (!outcome) {
-        std::lock_guard lock(completion->mutex);
-        if (!completion->failure) completion->failure = outcome.error();
+    explicit lane_completion(std::size_t count) noexcept : flow_terminal{&complete}, remaining(count) {}
+
+    static std::coroutine_handle<> complete(flow_terminal& terminal, flow_state& state) noexcept {
+        auto& group = static_cast<lane_completion&>(terminal);
+        const auto error = state.failure;
+        auto root = std::coroutine_handle<flow_promise<void>>::from_promise(
+            static_cast<flow_promise<void>&>(state));
+        root.destroy();
+        if (error) {
+            std::lock_guard lock(group.mutex);
+            if (!group.failure) group.failure = *error;
+        }
+        if (group.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) return group.parent;
+        return std::noop_coroutine();
     }
-    if (completion->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        executor::get().post(parent);
-    }
-}
+};
 
 template<class Fn>
 struct start_lanes {
     Fn& fn;
     std::size_t count;
     lane_completion& completion;
+    std::size_t affinity_group;
 
     bool await_ready() const noexcept { return count == 0; }
+
     void await_suspend(std::coroutine_handle<> parent) {
-        const auto n = count;
-        for (std::size_t i = 0; i < n; ++i) submit_lane(&fn, i, &completion, parent).submit();
+        const auto group = affinity_group;
+        auto& sink = completion;
+        auto& pool = executor::get();
+        // Allocate before handing any frame to workers. A failed allocation
+        // leaves all already-created tasks owned here.
+        std::vector<flow<>> tasks;
+        tasks.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) tasks.push_back(fn(i));
+        sink.parent = parent;
+        for (std::size_t i = 0; i < tasks.size(); ++i) {
+            const auto handle = flow_start::attach(std::move(tasks[i]), sink);
+            if (group) pool.post_on(static_cast<unsigned>((i / group) % pool.size()), handle);
+            else pool.post(handle);
+        }
     }
+
     void await_resume() const noexcept {}
 };
 
 template<class Fn>
-flow<> lanes(Fn& fn, std::size_t count) {
-    lane_completion completion{count, {}, {}};
-    co_await start_lanes<Fn>{fn, count, completion};
+flow<> lanes(Fn& fn, std::size_t count, std::size_t affinity_group = 0) {
+    lane_completion completion(count);
+    co_await start_lanes<Fn>{fn, count, completion, affinity_group};
     if (completion.failure) co_await fail(*completion.failure);
 }
 
@@ -294,13 +326,13 @@ class pipe_chain {
             const auto count = size();
             const auto grain = detail::grain_size();
             auto* pool = detail::pool_for(count, grain);
-            return detail::sum_ranges<Acc>(pool, 0, count, grain, [&](auto first, auto last) {
+            return detail::sum_ranges<Acc>(pool, count, grain, [&](auto first, auto last) {
                 Acc part{};
                 scan_indexed(first, last, [&](auto&& value) {
                     std::invoke(modify, part, std::forward<decltype(value)>(value));
                 });
                 return part;
-            }, true);
+            });
         } else {
             scan([&](auto&& value) {
                 std::invoke(modify, initial, std::forward<decltype(value)>(value));
@@ -524,11 +556,11 @@ public:
             auto* data = std::ranges::data(range_);
             const auto count = size();
             const auto grain = detail::grain_size();
-            return detail::sum_ranges<element>(detail::pool_for(count, grain), 0, count, grain,
+            return detail::sum_contiguous<element>(detail::pool_for(count, grain), count, grain,
                 [this, data](auto first, auto last) {
                     if (first == last) return element{};
                     return vector_sum(data + first, last - first);
-                }, true);
+                });
         } else {
             return total(element{}, [](auto& part, auto&& value) {
                 part += std::forward<decltype(value)>(value);
@@ -580,12 +612,19 @@ public:
         } else if constexpr (isolated_stages != 0 && sizeof...(Stages) == 1) {
             const auto n = size();
             output.resize(n, error{fault_kind::resource_exhausted});
+            if (n == 0) return output;
+            using stage = std::tuple_element_t<0, std::tuple<Stages...>>;
+            auto& processes = detail::isolated_pool<stage::kernel>::instance();
+            const auto active = std::min(n, processes.size());
             const auto grain = std::size_t(1);
             auto start = std::ranges::begin(range_);
-            detail::for_ranges(detail::pool_for(n, grain), 0, n, grain, [&](auto first, auto last) {
-                for (auto i = first; i < last; ++i) {
-                    apply<0, end>(start[static_cast<std::ranges::range_difference_t<R>>(i)],
-                        [&](element value) { output[i] = std::move(value); }, i);
+            detail::for_ranges(detail::pool_for(active, grain), 0, active, grain, [&](auto first, auto last) {
+                for (auto lane = first; lane < last; ++lane) {
+                    processes.run_batch(lane, n,
+                        [&](std::size_t i) -> decltype(auto) {
+                            return start[static_cast<std::ranges::range_difference_t<R>>(i)];
+                        },
+                        [&](std::size_t i, element value) { output[i] = std::move(value); });
                 }
             }, true);
             return output;
@@ -710,10 +749,10 @@ template<class T> requires (std::same_as<T, float> || std::same_as<T, double>)
     if (first.size() != second.size()) std::terminate();
     const auto n = first.size();
     const auto grain = detail::grain_size();
-    return detail::sum_ranges<T>(detail::pool_for(n, grain), 0, n, grain, [&](auto low, auto high) {
+    return detail::sum_contiguous<T>(detail::pool_for(n, grain), n, grain, [&](auto low, auto high) {
         if (low == high) return T{};
         return detail::simd_sum<T, true>(first.data() + low, second.data() + low, high - low);
-    }, true);
+    });
 }
 
 } // namespace silk

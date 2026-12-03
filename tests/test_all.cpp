@@ -185,6 +185,41 @@ silk::flow<> joined_deadline() {
     CHECK(value == 7);
 }
 
+silk::flow<> compact_timer(bool expire, std::atomic<unsigned>& reached) {
+    const auto answer = co_await silk::co::compute([]() noexcept { return 42; });
+    CHECK(answer == 42);
+    co_await silk::co::sleep_for(expire ? 500ms : 1ms);
+    reached.fetch_add(1, std::memory_order_relaxed);
+}
+
+void batched_paths() {
+    std::atomic<unsigned> reached{0};
+    auto task = [&](std::size_t i) {
+        auto flow = compact_timer(i == 4, reached);
+        return std::move(flow).timeout(i == 4 ? 30ms : 500ms);
+    };
+    auto outcome = silk::run(silk::detail::lanes(task, 8, 2));
+    CHECK(!outcome && outcome.error().kind == silk::fault_kind::timed_out);
+    CHECK(reached.load() == 7);
+
+    sockets pair;
+    pair.send_byte();
+    std::array<std::byte, 1> input{};
+    auto bytes = silk::run(silk::io::read_exact(silk::io::socket_ref{pair.fd[0]}, input).timeout(1s));
+    CHECK(bytes && bytes.value() == 1 && input.front() == std::byte{5});
+
+    std::array server_data{std::byte{0}, std::byte{0}};
+    std::array client_data{std::byte{9}, std::byte{13}};
+    auto [echo, received] = silk::all(
+        silk::io::read_then_write({pair.fd[0]}, server_data, server_data).timeout(1s),
+        silk::io::write_then_read({pair.fd[1]}, client_data, client_data).timeout(1s));
+    CHECK(echo && received && client_data[0] == std::byte{9} && client_data[1] == std::byte{13});
+
+    auto send_only = silk::run(silk::io::write_then_read({pair.fd[1]}, client_data, client_data).timeout(3ms));
+    CHECK(!send_only && send_only.error().kind == silk::fault_kind::timed_out);
+    CHECK(silk::run(silk::io::read_exact(pair.fd[0], server_data).timeout(1s)).value() == 2);
+}
+
 void protocols() {
     CHECK(silk::run(joined_deadline().timeout(20ms)));
     std::vector<int> trace;
@@ -279,6 +314,7 @@ int main(int argc, char** argv) {
     synchronous();
     asynchronous();
     protocols();
+    batched_paths();
     reentrant();
     isolation();
     CHECK(silk::run(recurse(1024)).value() == 1024);

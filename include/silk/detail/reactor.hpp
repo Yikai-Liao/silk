@@ -46,7 +46,20 @@ using native_handle = int;
 
 namespace detail {
 
-enum class io_kind { read, write, timer };
+enum class io_kind { read, write };
+
+struct timer_request {
+    clock::time_point when;
+    std::coroutine_handle<> handle;
+    flow_state* failure_target = nullptr;
+    timer_request* next = nullptr;
+};
+
+struct socket_step {
+    io_kind kind;
+    std::byte* buffer;
+    std::size_t size;
+};
 
 struct io_request;
 using deadline_queue = std::multimap<clock::time_point, io_request*>;
@@ -63,7 +76,11 @@ struct io_request {
     io_request* next = nullptr;
     std::uintptr_t id = 0;
     bool expired = false;
-    bool timer_cancelled = false;
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+    bool socket_would_block = false;
+    socket_step* following = nullptr;
+    bool kernel_pending = false;
+#endif
 #if defined(_WIN32)
     struct completion_record {
         OVERLAPPED ov{};
@@ -81,14 +98,58 @@ struct io_request {
         : kind(kind), fd(fd), buffer(buffer), size(size) {}
 };
 
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+// An exact socket exchange holds one request through all its short transfers
+// and changes direction only after the first buffer is complete.
+inline std::optional<result<std::size_t>> advance_exchange(io_request& request, std::size_t bytes) {
+    if (!bytes) return error{fault_kind::end_of_stream};
+    if (bytes < request.size) {
+        request.buffer += bytes;
+        request.size -= bytes;
+    } else if (request.following->size) {
+        auto step = *request.following;
+        request.following->size = 0;
+        request.kind = step.kind;
+        request.buffer = step.buffer;
+        request.size = step.size;
+    } else {
+        return std::size_t{0};
+    }
+    return std::nullopt;
+}
+
+inline std::optional<result<std::size_t>> try_exchange(io_request& request) {
+    for (;;) {
+        ssize_t count;
+        if (request.kind == io_kind::read) {
+            count = ::recv(request.fd, request.buffer, request.size, MSG_DONTWAIT);
+        } else {
+            count = ::send(request.fd, request.buffer, request.size, MSG_DONTWAIT | MSG_NOSIGNAL);
+        }
+        if (count >= 0) {
+            if (auto value = advance_exchange(request, static_cast<std::size_t>(count))) return value;
+            continue;
+        }
+        const auto status = errno;
+        if (status == EINTR) continue;
+        if (status != EAGAIN && status != EWOULDBLOCK) return error{fault_kind::io_error, status};
+        request.socket_would_block = true;
+        return std::nullopt;
+    }
+}
+#endif
+
 class reactor {
     static constexpr std::uintptr_t wake_id = 1;
     static constexpr std::uintptr_t cancel_id = 0;
     std::uintptr_t sequence_ = wake_id;
-    std::mutex inbox_mutex_;
-    io_request* inbox_ = nullptr;
-    io_request** tail_ = &inbox_;
+    std::atomic<io_request*> inbox_{nullptr};
+    std::atomic<timer_request*> timer_inbox_{nullptr};
     deadline_queue deadlines_;
+    std::vector<timer_request*> timers_;
+    static constexpr auto later = [](const timer_request* a, const timer_request* b) {
+        return a->when > b->when;
+    };
     std::unordered_map<std::uintptr_t, io_request*> active_;
     std::atomic<bool> stopping_{false};
 #if defined(_WIN32)
@@ -99,7 +160,10 @@ class reactor {
     uring ring_;
     std::mutex ring_state_;
     bool wake_armed_ = false;
-    inline static std::atomic<std::vector<std::unique_ptr<reactor>>*> heartbeat_ports_{nullptr};
+    std::atomic<bool> sleeping_{false};
+    std::atomic<bool> timers_pending_{false};
+    std::atomic<bool> restages_pending_{false};
+    io_request* restages_ = nullptr;
 #endif
     int port_ = ::epoll_create1(EPOLL_CLOEXEC);
     int event_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -108,16 +172,27 @@ class reactor {
 #endif
     std::jthread thread_;
 
-    static void finish(io_request& request, result<std::size_t> value) {
+    void ready(std::coroutine_handle<> handle) {
+        auto& pool = executor::get();
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+        if (ring_.available()) {
+            pool.post_on(*executor::current_worker(), handle);
+            return;
+        }
+#endif
+        pool.post(handle);
+    }
+
+    void finish(io_request& request, result<std::size_t> value) {
         request.value = std::move(value);
-        executor::get().post(request.handle);
+        ready(request.handle);
     }
 
     void retire(io_request& request, result<std::size_t> value) {
         if (!request.expired && request.deadline != clock::time_point::max()) {
             deadlines_.erase(request.alarm);
         }
-        if (request.id) active_.erase(request.id);
+        if (request.id & 1u) active_.erase(request.id);
 #if !defined(_WIN32)
         if (request.watched != -1) {
 #if defined(__linux__)
@@ -132,9 +207,7 @@ class reactor {
             ::close(request.watched);
         }
 #endif
-        if (request.expired && (request.kind != io_kind::timer || request.timer_cancelled)) {
-            value = error{fault_kind::timed_out};
-        }
+        if (request.expired) value = error{fault_kind::timed_out};
         finish(request, std::move(value));
     }
 
@@ -151,63 +224,98 @@ class reactor {
 #endif
     }
 
-    io_request* take_inbox() {
-        std::lock_guard lock(inbox_mutex_);
-        auto* requests = std::exchange(inbox_, nullptr);
-        tail_ = &inbox_;
-        return requests;
+    template<class Request, class Accept>
+    static void consume_inbox(std::atomic<Request*>& inbox, Accept accept) {
+        if (!inbox.load(std::memory_order_relaxed)) return;
+        auto* incoming = inbox.exchange(nullptr, std::memory_order_acquire);
+        Request* ordered = nullptr;
+        while (incoming) {
+            auto* request = incoming;
+            incoming = request->next;
+            request->next = ordered;
+            ordered = request;
+        }
+        while (ordered) {
+            auto* request = ordered;
+            ordered = request->next;
+            accept(*request);
+        }
+    }
+
+    void accept_inbox() {
+        consume_inbox(inbox_, [&](io_request& request) { admit(request); });
+        consume_inbox(timer_inbox_, [&](timer_request& request) {
+            timers_.push_back(&request);
+            std::push_heap(timers_.begin(), timers_.end(), later);
+        });
     }
 
     void admit(io_request& request) {
-        if (request.deadline <= clock::now()) {
-            if (request.kind == io_kind::timer && !request.timer_cancelled) finish(request, std::size_t{});
-            else finish(request, error{fault_kind::timed_out});
+        if (request.deadline != clock::time_point::max() && request.deadline <= clock::now()) {
+            finish(request, error{fault_kind::timed_out});
             return;
         }
         if (request.deadline != clock::time_point::max()) {
             request.alarm = deadlines_.emplace(request.deadline, &request);
         }
-        if (request.kind == io_kind::timer) return;
-        request.id = ++sequence_;
-        active_.emplace(request.id, &request);
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+        if (ring_.available() && request.deadline == clock::time_point::max()) {
+            // No cancel operation can outlive a request without a deadline.
+            // Its CQE can refer directly to the suspended frame.
+            request.id = reinterpret_cast<std::uintptr_t>(&request);
+        } else
+#endif
+        {
+            request.id = (++sequence_ << 1) | 1;
+            active_.emplace(request.id, &request);
+        }
         begin(request);
     }
 
     std::chrono::nanoseconds next_wait() const noexcept {
-        if (deadlines_.empty()) return std::chrono::nanoseconds::max();
+        const auto io_deadline = deadlines_.empty() ? clock::time_point::max() : deadlines_.begin()->first;
+        const auto timer_deadline = timers_.empty() ? clock::time_point::max() : timers_.front()->when;
+        const auto first = std::min(io_deadline, timer_deadline);
+        if (first == clock::time_point::max()) return std::chrono::nanoseconds::max();
         return std::max(std::chrono::nanoseconds(1),
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            deadlines_.begin()->first - clock::now()));
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(first - clock::now()));
+    }
+
+    static detached reject_timer(flow_state* failure_target) {
+        const auto handle = failure_target->reject(error{fault_kind::timed_out});
+        if (handle != std::noop_coroutine()) handle.resume();
+        co_return;
     }
 
     void expire() {
+        if (deadlines_.empty() && timers_.empty()) return;
         const auto now = clock::now();
         while (!deadlines_.empty() && deadlines_.begin()->first <= now) {
             auto* request = deadlines_.begin()->second;
             deadlines_.erase(deadlines_.begin());
             request->expired = true;
-            if (request->kind == io_kind::timer) retire(*request, std::size_t{});
-            else cancel(*request);
+            cancel(*request);
         }
-    }
-
-    std::chrono::nanoseconds prepare_wait() {
-#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        std::unique_lock lock(ring_state_, std::defer_lock);
-        if (ring_.available()) lock.lock();
-#endif
-        auto* requests = take_inbox();
-        while (requests) {
-            auto* request = requests;
-            requests = request->next;
-            admit(*request);
+        while (!timers_.empty() && timers_.front()->when <= now) {
+            std::pop_heap(timers_.begin(), timers_.end(), later);
+            auto* request = timers_.back();
+            timers_.pop_back();
+            if (request->failure_target) {
+                // The error can destroy arbitrary protocol locals. Resume
+                // after leaving the reactor's critical section.
+                ready(reject_timer(request->failure_target).handle);
+            } else {
+                ready(request->handle);
+            }
         }
-        expire();
-        return next_wait();
     }
 
     void loop() {
-        while (!stopping_.load(std::memory_order_acquire)) wait(prepare_wait());
+        while (!stopping_.load(std::memory_order_acquire)) {
+            accept_inbox();
+            expire();
+            wait(next_wait());
+        }
     }
 
 #if defined(_WIN32)
@@ -338,32 +446,90 @@ class reactor {
         while (::read(event_, &count, sizeof(count)) < 0 && errno == EINTR) {}
     }
 
-    void drain_ring(bool heartbeat = false) {
+    void drain_ring() {
         ring_.drain([&](std::uintptr_t id, int output) {
-            // The dedicated waiter owns wake and cancel control records.
-            // Leaving them in the CQ keeps its blocking wait observable.
-            if (heartbeat && id <= wake_id) return false;
             if (id == wake_id) {
                 drain_wake();
                 wake_armed_ = false;
             } else if (id != cancel_id) {
-                const auto entry = active_.find(id);
-                if (entry == active_.end()) std::terminate();
-                auto& request = *entry->second;
-                if (output >= 0) retire(request, static_cast<std::size_t>(output));
-                else retire(request, error{fault_kind::io_error, -output});
+                auto* request = id & 1u ? active_.at(id) : reinterpret_cast<io_request*>(id);
+                complete_transfer(*request, output);
             }
             return true;
         });
     }
 
-    static void heartbeat(unsigned worker) noexcept {
-        auto* ports = heartbeat_ports_.load(std::memory_order_acquire);
-        if (!ports) return;
-        auto& port = *(*ports)[worker];
-        if (!port.ring_.available() || !port.ring_.ready()) return;
-        std::unique_lock lock(port.ring_state_, std::try_to_lock);
-        if (lock) port.drain_ring(true);
+    void complete_transfer(io_request& request, int output) {
+        request.kernel_pending = false;
+        if (output < 0) {
+            retire(request, error{fault_kind::io_error, -output});
+        } else if (!request.following || request.expired) {
+            retire(request, static_cast<std::size_t>(output));
+        } else {
+            if (auto value = advance_exchange(request, static_cast<std::size_t>(output))) {
+                retire(request, *value);
+                return;
+            }
+            if (auto value = try_exchange(request)) {
+                retire(request, *value);
+                return;
+            }
+            // The SQ can be full during CQ iteration. Restage only after
+            // publishing the consumed CQEs, and before expiring deadlines.
+            request.next = restages_;
+            restages_ = &request;
+            restages_pending_.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    void interrupt() noexcept {
+        if (sleeping_.exchange(false, std::memory_order_seq_cst)) wake();
+    }
+
+    bool poll_ring(unsigned index, bool block, const std::atomic<std::uint64_t>& epoch,
+                   std::uint64_t observed) {
+        if (!ring_.available()) return false;
+        if (!block && !ring_.ready() && !ring_.kernel_work() &&
+            !inbox_.load(std::memory_order_relaxed) && !timer_inbox_.load(std::memory_order_relaxed) &&
+            !timers_pending_.load(std::memory_order_relaxed) &&
+            !restages_pending_.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        std::unique_lock lock(ring_state_, std::try_to_lock);
+        if (!lock) return false;
+        accept_inbox();
+        if (ring_.ready()) drain_ring();
+        while (auto* request = restages_) {
+            restages_ = request->next;
+            if (request->expired) retire(*request, error{fault_kind::timed_out});
+            else begin(*request);
+        }
+        restages_pending_.store(false, std::memory_order_relaxed);
+        expire();
+        timers_pending_.store(!deadlines_.empty() || !timers_.empty(), std::memory_order_relaxed);
+        auto delay = std::chrono::nanoseconds::zero();
+        if (block) {
+            if (!wake_armed_) {
+                auto& sqe = acquire_sqe();
+                sqe.opcode = IORING_OP_POLL_ADD;
+                sqe.fd = event_;
+                sqe.poll32_events = POLLIN;
+                sqe.user_data = wake_id;
+                wake_armed_ = true;
+            }
+            sleeping_.store(true, std::memory_order_seq_cst);
+            if (epoch.load(std::memory_order_seq_cst) == observed && !executor::get().has_mail(index)
+                && !inbox_.load(std::memory_order_seq_cst) && !timer_inbox_.load(std::memory_order_seq_cst)
+                && !restages_) {
+                delay = next_wait();
+            }
+        }
+        const auto status = ring_.enter(delay);
+        sleeping_.store(false, std::memory_order_seq_cst);
+        if (status < 0 && status != -EINTR && status != -ETIME &&
+            status != -EBUSY && status != -EAGAIN) std::terminate();
+        if (ring_.ready()) drain_ring();
+        return true;
     }
 #endif
 
@@ -379,6 +545,11 @@ class reactor {
             if (request.socket) {
                 sqe.opcode = request.kind == io_kind::read ? IORING_OP_RECV : IORING_OP_SEND;
                 if (request.kind == io_kind::write) sqe.msg_flags = MSG_NOSIGNAL;
+#if defined(IORING_RECVSEND_POLL_FIRST)
+                if (request.socket_would_block && ring_.supports_poll_first()) {
+                    sqe.ioprio |= IORING_RECVSEND_POLL_FIRST;
+                }
+#endif
             } else {
                 sqe.opcode = request.kind == io_kind::read ? IORING_OP_READ : IORING_OP_WRITE;
                 sqe.off = static_cast<__u64>(-1);
@@ -387,6 +558,7 @@ class reactor {
             sqe.addr = reinterpret_cast<std::uintptr_t>(request.buffer);
             sqe.len = static_cast<unsigned>(std::min<std::size_t>(request.size, INT_MAX));
             sqe.user_data = request.id;
+            request.kernel_pending = true;
             return;
         }
 #endif
@@ -406,6 +578,7 @@ class reactor {
     void cancel(io_request& request) {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
         if (ring_.available()) {
+            if (!request.kernel_pending) return;
             // Acquiring an SQE may drain the original CQE. Capture the ID
             // first and never touch the request after acquiring the SQE.
             const auto target = request.id;
@@ -421,27 +594,6 @@ class reactor {
 
     void wait(std::chrono::nanoseconds delay) {
 #if defined(__linux__)
-#if !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-        if (ring_.available()) {
-            {
-                std::lock_guard lock(ring_state_);
-                if (!wake_armed_) {
-                    auto& sqe = acquire_sqe();
-                    sqe.opcode = IORING_OP_POLL_ADD;
-                    sqe.fd = event_;
-                    sqe.poll32_events = POLLIN;
-                    sqe.user_data = wake_id;
-                    wake_armed_ = true;
-                }
-            }
-            const auto status = ring_.enter(delay);
-            if (status < 0 && status != -EINTR && status != -ETIME &&
-                status != -EBUSY && status != -EAGAIN) std::terminate();
-            std::lock_guard lock(ring_state_);
-            drain_ring();
-            return;
-        }
-#endif
         const auto millis = delay == std::chrono::nanoseconds::max() ? -1 :
             static_cast<int>(std::min<long long>(INT_MAX, std::chrono::ceil<std::chrono::milliseconds>(delay).count()));
         std::array<epoll_event, 64> events{};
@@ -485,6 +637,9 @@ public:
         EV_SET(&change, wake_id, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
         if (::kevent(port_, &change, 1, nullptr, 0, nullptr) < 0) return;
 #endif
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+        if (ring_.available()) return;
+#endif
         thread_ = std::jthread([this] { loop(); });
     }
 
@@ -504,31 +659,17 @@ public:
 #endif
     }
 
-    static reactor& instance(native_handle fd = 0) {
-        // Stable descriptor routing keeps every operation for the same
-        // descriptor on the same completion port throughout its lifetime.
-        auto count = executor::get().size();
-        struct service_bank {
-            std::vector<std::unique_ptr<reactor>> ports;
+    struct service_bank;
 
-            explicit service_bank(unsigned count) {
-                for (unsigned i = 0; i < count; ++i) ports.push_back(std::make_unique<reactor>());
+    static reactor& instance(native_handle fd = 0);
+    static reactor& for_request(native_handle fd);
+    
+    [[nodiscard]] bool batches_sockets() const noexcept {
 #if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-                heartbeat_ports_.store(&ports, std::memory_order_release);
-                executor::install_heartbeat(&heartbeat);
+        return ring_.available();
+#else
+        return false;
 #endif
-            }
-
-            ~service_bank() {
-#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
-                executor::install_heartbeat(nullptr);
-                heartbeat_ports_.store(nullptr, std::memory_order_release);
-#endif
-            }
-        };
-        static service_bank services(count);
-        const auto hash = static_cast<std::uintptr_t>(fd);
-        return *services.ports[hash % services.ports.size()];
     }
 
     static const char* backend() {
@@ -544,22 +685,89 @@ public:
 #endif
     }
 
-    bool enqueue(io_request& request) {
-        if (!thread_.joinable()) {
-            request.value = error{fault_kind::resource_exhausted};
-            return false;
+    template<class Request>
+    bool publish(std::atomic<Request*>& inbox, Request& request) {
+        const auto integrated = batches_sockets();
+        if (!integrated && !thread_.joinable()) return false;
+        auto* head = inbox.load(std::memory_order_relaxed);
+        do {
+            request.next = head;
+        } while (!inbox.compare_exchange_weak(head, &request, std::memory_order_seq_cst,
+                                              std::memory_order_relaxed));
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+        if (integrated) {
+            if (sleeping_.load(std::memory_order_seq_cst)) interrupt();
+            return true;
         }
-        bool notify;
-        {
-            std::lock_guard lock(inbox_mutex_);
-            notify = inbox_ == nullptr;
-            *tail_ = &request;
-            tail_ = &request.next;
-        }
-        if (notify) wake();
+#endif
+        if (!head) wake();
         return true;
     }
+
+    bool enqueue(io_request& request) {
+        if (publish(inbox_, request)) return true;
+        request.value = error{fault_kind::resource_exhausted};
+        return false;
+    }
+
+    bool enqueue(timer_request& request) { return publish(timer_inbox_, request); }
+
 };
+
+struct reactor::service_bank : worker_events {
+    std::vector<std::unique_ptr<reactor>> ports;
+
+    explicit service_bank(unsigned count) {
+        for (unsigned i = 0; i < count; ++i) ports.push_back(std::make_unique<reactor>());
+    }
+
+    static service_bank& get() {
+        static service_bank* bank = [] {
+            auto& pool = executor::get();
+            auto service = std::make_unique<service_bank>(pool.size());
+            auto* result = service.get();
+            pool.install_events(std::move(service));
+            return result;
+        }();
+        return *bank;
+    }
+
+    bool poll(unsigned index, bool block, const std::atomic<std::uint64_t>& epoch,
+              std::uint64_t observed) override {
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+        return ports[index]->poll_ring(index, block, epoch, observed);
+#else
+        (void)index;
+        (void)block;
+        (void)epoch;
+        (void)observed;
+        return false;
+#endif
+    }
+
+    void interrupt(unsigned index) noexcept override {
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+        ports[index]->interrupt();
+#else
+        (void)index;
+#endif
+    }
+};
+
+inline reactor& reactor::instance(native_handle fd) {
+    const auto& ports = service_bank::get().ports;
+    return *ports[static_cast<std::uintptr_t>(fd) % ports.size()];
+}
+
+inline reactor& reactor::for_request(native_handle fd) {
+#if defined(__linux__) && !(defined(SILK_FORCE_EPOLL) && SILK_FORCE_EPOLL)
+    if (auto index = executor::current_worker()) {
+        auto& port = *service_bank::get().ports[*index];
+        if (port.ring_.available()) return port;
+    }
+#endif
+    return instance(fd);
+}
 
 } // namespace detail
 } // namespace silk

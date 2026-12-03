@@ -46,38 +46,55 @@ struct frame_allocation {
     }
 };
 
+struct flow_state;
+
+// A group owns its root frames through a terminal, in place of allocating
+// an observer coroutine for each independent task.
+struct flow_terminal {
+    std::coroutine_handle<> (*finish)(flow_terminal&, flow_state&) noexcept;
+};
+
 struct flow_state {
     std::coroutine_handle<> continuation;
-    flow_state* propagate_to = nullptr;
+    union {
+        flow_state* parent = nullptr;
+        flow_terminal* terminal;
+    };
     clock::time_point deadline = clock::time_point::max();
     std::optional<error> failure;
+
+    std::coroutine_handle<> resume_target() noexcept {
+        if (continuation) return continuation;
+        return terminal->finish(*terminal, *this);
+    }
 
     std::coroutine_handle<> reject(error failure) noexcept {
         auto* state = this;
         while (true) {
             state->failure = failure;
-            if (!state->propagate_to) return state->continuation;
-            state = state->propagate_to;
+            if (!state->continuation || !state->parent) return state->resume_target();
+            state = state->parent;
         }
     }
 };
 
-struct flow_promise_base : frame_allocation {
-    flow_state state;
+struct flow_start;
+
+struct flow_promise_base : frame_allocation, flow_state {
     std::suspend_always initial_suspend() const noexcept { return {}; }
 
     struct completion {
         bool await_ready() const noexcept { return false; }
         template<class Promise>
         std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) const noexcept {
-            auto& state = handle.promise().state;
-            return state.failure ? state.reject(*state.failure) : state.continuation;
+            auto& state = handle.promise();
+            return state.failure ? state.reject(*state.failure) : state.resume_target();
         }
         void await_resume() const noexcept {}
     };
 
     completion final_suspend() const noexcept { return {}; }
-    void unhandled_exception() noexcept { state.failure = error{fault_kind::exception}; }
+    void unhandled_exception() noexcept { failure = error{fault_kind::exception}; }
 };
 
 template<class T>
@@ -91,7 +108,7 @@ struct flow_promise : flow_promise_base {
     }
 
     result<T> take() {
-        if (state.failure) return *state.failure;
+        if (failure) return *failure;
         return result<T>::success(std::move(*output));
     }
 };
@@ -101,7 +118,7 @@ struct flow_promise<void> : flow_promise_base {
     flow<> get_return_object() noexcept;
     void return_void() const noexcept {}
     result<> take() const noexcept {
-        if (state.failure) return *state.failure;
+        if (failure) return *failure;
         return {};
     }
 };
@@ -124,17 +141,17 @@ public:
     bool await_ready() const noexcept { return false; }
 
     void inherit_deadline(clock::time_point deadline) noexcept {
-        handle_.promise().state.deadline = std::min(handle_.promise().state.deadline, deadline);
+        handle_.promise().deadline = std::min(handle_.promise().deadline, deadline);
     }
 
     template<class Parent>
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Parent> parent) noexcept {
-        auto& child = handle_.promise().state;
+        auto& child = handle_.promise();
         child.continuation = parent;
         if (budget_ != clock::duration::max()) inherit_deadline(deadline_after(budget_));
         if constexpr (std::derived_from<Parent, flow_promise_base>) {
-            child.deadline = std::min(child.deadline, parent.promise().state.deadline);
-            if constexpr (!Capture) child.propagate_to = &parent.promise().state;
+            child.deadline = std::min(child.deadline, parent.promise().deadline);
+            if constexpr (!Capture) child.parent = &parent.promise();
         } else {
             static_assert(Capture, "use attempt() to observe errors from a foreign coroutine");
         }
@@ -181,6 +198,7 @@ class [[nodiscard]] flow {
 
     explicit flow(handle_type handle) noexcept : handle_(handle) {}
     friend detail::flow_promise<T>;
+    friend detail::flow_start;
 
     template<class U>
     friend detail::flow_await<U, true> attempt(flow<U> op) noexcept;
@@ -214,6 +232,17 @@ public:
     }
 };
 
+struct detail::flow_start {
+    static std::coroutine_handle<> attach(flow<>&& task, flow_terminal& terminal) noexcept {
+        auto handle = std::exchange(task.handle_, {});
+        handle.promise().terminal = &terminal;
+        if (task.budget_ != clock::duration::max()) {
+            handle.promise().deadline = deadline_after(task.budget_);
+        }
+        return handle;
+    }
+};
+
 template<class T>
 flow<T> detail::flow_promise<T>::get_return_object() noexcept {
     return flow<T>(std::coroutine_handle<flow_promise<T>>::from_promise(*this));
@@ -236,7 +265,7 @@ struct failure_await {
 
     template<class Promise>
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) const noexcept {
-        return handle.promise().state.reject(failure);
+        return handle.promise().reject(failure);
     }
 
     void await_resume() const noexcept {}
@@ -306,7 +335,7 @@ struct join_await {
     template<class Parent>
     void await_suspend(std::coroutine_handle<Parent> parent) {
         // Parent may resume after the last submit. No frame access follows it.
-        const auto deadline = parent.promise().state.deadline;
+        const auto deadline = parent.promise().deadline;
         [&]<std::size_t... I>(std::index_sequence<I...>) {
             auto children = std::tuple{join_child<I>(
                 std::move(std::get<I>(tasks)), state, parent, deadline)...};
@@ -383,7 +412,70 @@ flow<std::tuple<joined_value<Ops, T>...>> join_values(std::tuple<flow<T>...> tas
 
 } // namespace detail
 
+namespace detail {
+
+template<class Fn>
+class compute_await : cpu_slice {
+    using value_type = std::decay_t<std::invoke_result_t<Fn&>>;
+    struct unit {};
+    using storage = std::conditional_t<std::is_void_v<value_type>, unit, value_type>;
+
+    Fn work_;
+    std::optional<storage> value_;
+    std::coroutine_handle<> continuation_;
+    flow_state* state_ = nullptr;
+    std::optional<unsigned> worker_;
+
+    static void execute(cpu_slice* slice) noexcept {
+        auto& self = *static_cast<compute_await*>(slice);
+        const auto worker = self.worker_;
+        auto continuation = self.continuation_;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+#endif
+            if constexpr (std::is_void_v<value_type>) std::invoke(self.work_);
+            else self.value_.emplace(std::invoke(self.work_));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        } catch (...) {
+            continuation = self.state_->reject(error{fault_kind::exception});
+        }
+#endif
+        // Rejecting can destroy the awaiter with its branch. Queue
+        // publication is also the final reference to a successful result.
+        if (continuation == std::noop_coroutine()) return;
+        auto& pool = executor::get();
+        if (worker) pool.post_on(*worker, continuation);
+        else pool.post(continuation);
+    }
+
+public:
+    explicit compute_await(Fn work) : cpu_slice{&execute}, work_(std::move(work)) {}
+    bool await_ready() const noexcept { return false; }
+
+    template<class Promise>
+    void await_suspend(std::coroutine_handle<Promise> handle) {
+        continuation_ = handle;
+        state_ = &handle.promise();
+        worker_ = executor::current_worker();
+        executor::get().post(*this, false);
+    }
+
+    auto await_resume() {
+        if constexpr (!std::is_void_v<value_type>) return std::move(*value_);
+    }
+};
+
+} // namespace detail
+
 namespace co {
+
+// Runs a CPU step on the shared workers and resumes the flow on its original
+// logical worker. The task itself runs to completion once claimed.
+template<class Fn>
+[[nodiscard]] auto compute(Fn&& work) {
+    return detail::compute_await<std::decay_t<Fn>>(std::forward<Fn>(work));
+}
+
 
 template<class... Ops>
 [[nodiscard]] auto all(Ops&&... ops) {

@@ -39,6 +39,7 @@ class uring {
     unsigned* sq_head_ = nullptr;
     unsigned* sq_tail_ = nullptr;
     unsigned* sq_mask_ = nullptr;
+    unsigned* sq_flags_ = nullptr;
     unsigned* sq_array_ = nullptr;
     unsigned* cq_head_ = nullptr;
     unsigned* cq_tail_ = nullptr;
@@ -47,6 +48,7 @@ class uring {
     unsigned written_ = 0;
     unsigned entered_ = 0;
     unsigned capacity_ = 0;
+    bool cooperative_ = false;
 
     static unsigned acquire(unsigned* value) noexcept {
         return std::atomic_ref<unsigned>(*value).load(std::memory_order_acquire);
@@ -58,9 +60,28 @@ class uring {
 public:
     uring() noexcept {
         io_uring_params p{};
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+        p.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+#if defined(IORING_SETUP_NO_SQARRAY)
+        p.flags |= IORING_SETUP_NO_SQARRAY;
+#endif
         fd_ = static_cast<int>(::syscall(SYS_io_uring_setup, 512u, &p));
+#if defined(IORING_SETUP_NO_SQARRAY)
+        if (fd_ < 0 && errno == EINVAL) {
+            p = {};
+            p.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+            fd_ = static_cast<int>(::syscall(SYS_io_uring_setup, 512u, &p));
+        }
+#endif
+        cooperative_ = fd_ >= 0;
+#endif
+        if (fd_ < 0) {
+            p = {};
+            fd_ = static_cast<int>(::syscall(SYS_io_uring_setup, 512u, &p));
+        }
         if (fd_ < 0) return;
-        const auto sq_bytes = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+        const auto sq_bytes = p.sq_off.array ? p.sq_off.array + p.sq_entries * sizeof(unsigned) :
+                                              p.sq_off.dropped + sizeof(unsigned);
         const auto cq_bytes = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
         const bool shared = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
         if (!(p.features & IORING_FEAT_EXT_ARG) ||
@@ -76,7 +97,8 @@ public:
         sq_head_ = sq_ring_.at<unsigned>(p.sq_off.head);
         sq_tail_ = sq_ring_.at<unsigned>(p.sq_off.tail);
         sq_mask_ = sq_ring_.at<unsigned>(p.sq_off.ring_mask);
-        sq_array_ = sq_ring_.at<unsigned>(p.sq_off.array);
+        sq_flags_ = sq_ring_.at<unsigned>(p.sq_off.flags);
+        if (p.sq_off.array) sq_array_ = sq_ring_.at<unsigned>(p.sq_off.array);
         cq_head_ = cq.at<unsigned>(p.cq_off.head);
         cq_tail_ = cq.at<unsigned>(p.cq_off.tail);
         cq_mask_ = cq.at<unsigned>(p.cq_off.ring_mask);
@@ -84,17 +106,29 @@ public:
         capacity_ = p.sq_entries;
     }
 
-    ~uring() { if (fd_ >= 0) ::close(fd_); }
+    ~uring() {
+        if (fd_ < 0) return;
+        ::close(fd_);
+    }
     uring(const uring&) = delete;
     [[nodiscard]] bool available() const noexcept { return fd_ >= 0; }
 
     io_uring_sqe* stage() noexcept {
         if (written_ - acquire(sq_head_) >= capacity_) return nullptr;
         const auto index = written_++ & *sq_mask_;
-        sq_array_[index] = index;
+        if (sq_array_) sq_array_[index] = index;
         auto* sqe = submissions_.at<io_uring_sqe>(0) + index;
         std::memset(sqe, 0, sizeof(*sqe));
         return sqe;
+    }
+
+    [[nodiscard]] bool supports_poll_first() const noexcept { return cooperative_; }
+
+    [[nodiscard]] bool kernel_work() const noexcept {
+#if defined(IORING_SQ_TASKRUN)
+        if (cooperative_) return acquire(sq_flags_) & IORING_SQ_TASKRUN;
+#endif
+        return false;
     }
 
     [[nodiscard]] bool ready() const noexcept {
@@ -116,22 +150,26 @@ public:
     // EXT_ARG consumes the timeout during the syscall. No SQE references it.
     int enter(std::chrono::nanoseconds delay) noexcept {
         publish(sq_tail_, written_);
-        unsigned flags = 0;
+        const bool service = kernel_work();
+        unsigned flags = service ? IORING_ENTER_GETEVENTS : 0u;
         io_uring_getevents_arg arg{};
         __kernel_timespec timeout{};
         const bool blocking = delay != std::chrono::nanoseconds::zero();
         if (blocking) {
-            flags = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
+            flags = IORING_ENTER_GETEVENTS;
             if (delay != std::chrono::nanoseconds::max()) {
+                flags |= IORING_ENTER_EXT_ARG;
                 const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(delay);
                 timeout.tv_sec = seconds.count();
                 timeout.tv_nsec = (delay - seconds).count();
                 arg.ts = static_cast<__u64>(reinterpret_cast<std::uintptr_t>(&timeout));
             }
         }
-        if (entered_ == written_ && !blocking) return 0;
+        if (entered_ == written_ && !blocking && !service) return 0;
         const auto status = ::syscall(SYS_io_uring_enter, fd_, written_ - entered_,
-                                      blocking ? 1u : 0u, flags, &arg, sizeof(arg));
+                                      blocking ? 1u : 0u, flags,
+                                      flags & IORING_ENTER_EXT_ARG ? &arg : nullptr,
+                                      flags & IORING_ENTER_EXT_ARG ? sizeof(arg) : 0u);
         if (status >= 0) entered_ += static_cast<unsigned>(status);
         else entered_ = acquire(sq_head_);
         return status < 0 ? -errno : 0;

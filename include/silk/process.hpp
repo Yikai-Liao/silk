@@ -16,6 +16,9 @@
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -274,8 +277,16 @@ struct kernel_layout {
     using wire_output = std::conditional_t<std::is_void_v<output>, std::byte, output>;
     static_assert(shm_safe<input>);
     static_assert(shm_safe<wire_output>);
-    std::array<std::byte, sizeof(input)> in;
-    std::array<std::byte, sizeof(wire_output)> out;
+    struct slot {
+        std::array<std::byte, sizeof(input)> in;
+        std::array<std::byte, sizeof(wire_output)> out;
+    };
+    static constexpr std::size_t capacity = std::clamp<std::size_t>(16384 / sizeof(slot), 1, 64);
+    static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
+
+    std::uint32_t end;
+    alignas(std::atomic_ref<std::uint32_t>::required_alignment) std::uint32_t completed;
+    std::array<slot, capacity> work;
 };
 
 template<auto Fn>
@@ -290,12 +301,20 @@ bool register_kernel(const char* name) {
     }
     entries.push_back({name, &kernel_identity<Fn>, sizeof(layout), [](void* memory) {
         auto& wire = *static_cast<layout*>(memory);
-        auto input = std::bit_cast<typename layout::input>(wire.in);
-        if constexpr (std::is_void_v<typename layout::output>) {
-            std::invoke(Fn, input);
-        } else {
-            const auto output = std::invoke(Fn, input);
-            std::memcpy(wire.out.data(), &output, sizeof(output));
+        auto progress = std::atomic_ref(wire.completed);
+        const auto first = progress.load(std::memory_order_acquire);
+        for (auto i = first; i < wire.end; ++i) {
+            auto& slot = wire.work[i];
+            auto input = std::bit_cast<typename layout::input>(slot.in);
+            if constexpr (std::is_void_v<typename layout::output>) {
+                std::invoke(Fn, input);
+            } else {
+                const auto output = std::invoke(Fn, input);
+                std::memcpy(slot.out.data(), &output, sizeof(output));
+            }
+            // The host can recover this prefix even if the next kernel
+            // faults before the process sends an acknowledgement.
+            progress.store(i + 1, std::memory_order_release);
         }
     }});
     return true;
@@ -372,12 +391,12 @@ public:
 #endif
     }
 
-    bool exchange() noexcept {
+    bool exchange(char command) noexcept {
         char reply = 0;
 #if defined(_WIN32)
-        return byte_write(input_, 'w') && byte_read(output_, reply) && reply == 'd';
+        return byte_write(input_, command) && byte_read(output_, reply) && reply == 'd';
 #else
-        return byte_write(socket_, 'w') && byte_read(socket_, reply) && reply == 'd';
+        return byte_write(socket_, command) && byte_read(socket_, reply) && reply == 'd';
 #endif
     }
 
@@ -514,26 +533,74 @@ public:
         return pool;
     }
 
+    std::size_t size() const noexcept { return lanes_.size(); }
+
     result<Out> run(std::size_t index, const In& input) {
-        if (!name_) return error{fault_kind::resource_exhausted};
-        auto& lane = *lanes_[index % lanes_.size()];
+        auto& lane = *lanes_[index % size()];
         std::lock_guard lock(lane.mutex);
-        if (!lane.region.data() && !lane.region.create(sizeof(layout))) {
-            return error{fault_kind::resource_exhausted};
+        result<Out> output(error{fault_kind::resource_exhausted});
+        dispatch(lane, 1, 'w', [&](std::size_t) -> const In& { return input; },
+                 [&](std::size_t, result<Out> value) { output = std::move(value); });
+        return output;
+    }
+
+    template<class Input, class Emit>
+    void run_batch(std::size_t index, std::size_t count, Input input, Emit emit) {
+        auto& lane = *lanes_[index];
+        std::lock_guard lock(lane.mutex);
+        struct release_mappings {
+            worker_process& process;
+            ~release_mappings() {
+                if (process.running() && !process.exchange('u')) process.reset();
+            }
+        } cleanup{lane.process};
+
+        const auto stride = size();
+        while (index < count) {
+            const auto length = std::min(layout::capacity, 1 + (count - 1 - index) / stride);
+            dispatch(lane, length, 'b',
+                     [&](std::size_t offset) -> decltype(auto) { return input(index + offset * stride); },
+                     [&](std::size_t offset, result<Out> value) { emit(index + offset * stride, std::move(value)); });
+            index += length * stride;
         }
-        if (!lane.process.running() && !lane.process.spawn(name_, lane.region.name)) {
-            return error{fault_kind::resource_exhausted};
+    }
+
+private:
+    template<class Input, class Emit>
+    void dispatch(lane& lane, std::size_t length, char command, Input input, Emit emit) {
+        if (!name_ || (!lane.region.data() && !lane.region.create(sizeof(layout)))) {
+            for (std::size_t i = 0; i < length; ++i) emit(i, error{fault_kind::resource_exhausted});
+            return;
         }
         auto& wire = *static_cast<layout*>(lane.region.data());
-        std::memcpy(wire.in.data(), &input, sizeof(input));
-        if (!lane.process.exchange()) {
-            lane.process.reset();
-            (void)lane.process.spawn(name_, lane.region.name);
-            return error{fault_kind::worker_crashed};
+        for (std::size_t i = 0; i < length; ++i) {
+            const In& value = input(i);
+            std::memcpy(wire.work[i].in.data(), &value, sizeof(In));
         }
-        if constexpr (std::is_void_v<Out>) return {};
-        else return result<Out>::success(std::bit_cast<Out>(wire.out));
+        wire.end = static_cast<std::uint32_t>(length);
+        auto progress = std::atomic_ref(wire.completed);
+        std::uint32_t next = 0;
+        while (next < length) {
+            if (!lane.process.running() && !lane.process.spawn(name_, lane.region.name)) {
+                for (; next < length; ++next) emit(next, error{fault_kind::resource_exhausted});
+                return;
+            }
+            progress.store(next, std::memory_order_release);
+            const bool acknowledged = lane.process.exchange(command);
+            if (!acknowledged) lane.process.reset();
+            const auto completed = std::clamp(progress.load(std::memory_order_acquire), next, wire.end);
+            for (; next < completed; ++next) {
+                if constexpr (std::is_void_v<Out>) emit(next, result<Out>{});
+                else emit(next, result<Out>::success(std::bit_cast<Out>(wire.work[next].out)));
+            }
+            if (next < length) {
+                if (acknowledged) lane.process.reset();
+                emit(next++, error{fault_kind::worker_crashed});
+            }
+            if (!lane.process.running()) (void)lane.process.spawn(name_, lane.region.name);
+        }
     }
+
 };
 
 } // namespace detail
@@ -550,6 +617,10 @@ public:
 #else
     const struct rlimit limit{0, 0};
     if (::setrlimit(RLIMIT_CORE, &limit) != 0) return 127;
+#if defined(__linux__)
+    // core_pattern can pipe a dump to a helper even with a zero rlimit.
+    if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 127;
+#endif
     const auto in = detail::worker_socket;
     const auto out = detail::worker_socket;
 #endif
@@ -562,9 +633,12 @@ public:
         detail::shared_region region;
         if (!region.open(name, entry.size)) return 127;
         char command;
-        while (detail::byte_read(in, command) && command == 'w') {
-            entry.invoke(region.data());
-            detail::worker_regions.clear();
+        while (detail::byte_read(in, command)) {
+            if (command == 'b' || command == 'w') entry.invoke(region.data());
+            else if (command != 'u') return 127;
+            // A batch keeps mappings valid across its commands. The parent
+            // drops the batch lease before returning from collect().
+            if (command != 'b') detail::worker_regions.clear();
             if (!detail::byte_write(out, 'd')) break;
         }
         return 0;

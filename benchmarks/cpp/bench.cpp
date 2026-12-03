@@ -259,15 +259,21 @@ static silk::flow<> silk_endpoint(io_work* work, std::size_t task) {
     const auto reply = std::span(buffer).first(64);
     for (std::size_t i = 0; i < link.turns; ++i) {
         if (server) {
-            (void)co_await silk::io::read_exact(fd, req);
-            work->respond(link, reply);
-            (void)co_await silk::io::write_all(fd, reply);
+            if (work->workload == 4 || link.probe) {
+                check((co_await silk::co::read_then_write({fd}, req, reply)).has_value());
+            } else {
+                (void)co_await silk::io::read_exact(fd, req);
+                const auto seed = std::to_integer<std::uint64_t>(buffer.front());
+                const auto rounds = work->hashes_per_request;
+                buffer.front() = static_cast<std::byte>(co_await silk::co::compute(
+                    [seed, rounds] { return hashes(seed, rounds); }));
+                (void)co_await silk::io::write_all(fd, reply);
+            }
         } else {
-            if (link.probe) co_await silk::io::sleep_for(1ms);
+            if (link.probe) co_await silk::co::sleep_for(1ms);
             buffer[0] = static_cast<std::byte>(i);
             const auto started = clock_type::now();
-            (void)co_await silk::io::write_all(fd, req);
-            (void)co_await silk::io::read_exact(fd, reply);
+            check((co_await silk::co::write_then_read({fd}, req, reply)).has_value());
             work->recorded(link, i, buffer[0], started);
         }
     }
@@ -411,7 +417,7 @@ static measurement networking(int workload, engine which, unsigned threads, unsi
     if (which == engine::silk) {
         auto endpoint = [&](std::size_t i) { return silk_endpoint(&work, i); };
         work.start = clock_type::now();
-        check(silk::run(silk::detail::lanes(endpoint, work.count * 2)).has_value());
+        check(silk::run(silk::detail::lanes(endpoint, work.count * 2, 2)).has_value());
     } else if (which == engine::asio) {
         asio::io_context context(threads);
         std::vector<std::jthread> workers;
@@ -475,7 +481,7 @@ static bool fork_worker(std::span<float> shard) {
         ::close(in[1]);
         ::close(out[0]);
         const struct rlimit limit{0, 0};
-        if (::setrlimit(RLIMIT_CORE, &limit) != 0) _exit(127);
+        if (::setrlimit(RLIMIT_CORE, &limit) != 0 || ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) _exit(127);
         std::array<float, 65536> input;
         if (!pipe_copy(in[0], input.data(), shard.size_bytes(), false)) _exit(127);
         auto output = shard_sum(input);
@@ -587,7 +593,7 @@ static std::int64_t rss() {
         baseline = rss();
         auto timer = [&](std::size_t) -> silk::flow<> {
             registered.count_down();
-            co_await silk::io::sleep_for(1h);
+            co_await silk::co::sleep_for(1h);
         };
         std::thread driver([&] { (void)silk::run(silk::detail::lanes(timer, count)); });
         driver.detach();
