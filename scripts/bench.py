@@ -23,6 +23,9 @@ ROWS = {
     5: ("silk", "tokio", "tokio-rayon", "asio", "liburing", "go"),
     6: ("silk", "fork-pipe"),
     7: ("silk", "tokio", "asio", "liburing", "go"),
+    8: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    9: ("silk", "tokio", "tokio-rayon", "asio", "go"),
+    10: ("silk", "fork-pipe"),
 }
 BINARIES = {
     "rayon": "rust/release/silk-bench-rust",
@@ -30,7 +33,7 @@ BINARIES = {
     "tokio-rayon": "rust/release/silk-bench-rust",
     "go": "bench-go",
 }
-EXPECTED = {1: 4_488_100_000, 4: 200000, 5: 32768, 6: 254, 7: 50000}
+EXPECTED = {1: 4_488_100_000, 4: 200000, 5: 32768, 6: 254, 7: 50000, 9: 4096, 10: 126}
 
 
 def physical_affinity():
@@ -87,7 +90,7 @@ def write_summary(directory):
 
 
 def batches(workload, engines, warmups, samples):
-    if workload == 6:
+    if workload in (6, 10):
         # Keep both crash-isolation baselines alive through warmup and sample
         # phases so an initialized worker pool can actually be measured.
         for engine in engines:
@@ -152,10 +155,12 @@ def run(args):
                         raise RuntimeError(f"invalid completion count: {sample}")
                     if workload == 2 and not 3145725 <= checksum <= 3145729:
                         raise RuntimeError(f"invalid W2 dot product: {sample}")
-                    if workload in (1, 3) and verified.setdefault(workload, checksum) != checksum:
+                    if workload in (1, 3, 8) and verified.setdefault(workload, checksum) != checksum:
                         raise RuntimeError(f"cross-language checksum mismatch on W{workload}: {sample}")
-                    if ((workload in (4, 7) and observations != checksum) or
-                            (workload == 5 and not 0 < observations <= 8 * 128)):
+                    fixed_observations = {4: checksum, 7: checksum, 8: 128, 10: 128}
+                    if ((workload in fixed_observations and observations != fixed_observations[workload]) or
+                            (workload == 5 and not 0 < observations <= 8 * 128) or
+                            (workload == 9 and (not 0 < observations <= 8 * 64 or observations % 8))):
                         raise RuntimeError(f"missing or invalid observations: {sample}")
                     phase = "warmup" if offset < args.warmups else "sample"
                     index = offset + 1 if phase == "warmup" else offset - args.warmups + 1

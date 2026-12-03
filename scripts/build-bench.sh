@@ -7,7 +7,7 @@ if [[ ! -d "$taskflow/taskflow" ]]; then
     curl -fsSL https://codeload.github.com/taskflow/taskflow/tar.gz/refs/tags/v3.10.0 | tar -xz -C build/deps
 fi
 "${CXX:-g++}" -std=c++20 -O3 -march=native -DNDEBUG -fopenmp -pthread \
-    -Iinclude -I"$taskflow" benchmarks/cpp/bench.cpp -o build/bench-cpp -ltbb -luring
+    -Iinclude -I"$taskflow" benchmarks/cpp/bench.cpp benchmarks/cpp/scenarios.cpp -o build/bench-cpp -ltbb -luring
 RUSTFLAGS="-C target-cpu=native" CARGO_TARGET_DIR="$PWD/build/rust" \
     cargo build --locked --release --manifest-path benchmarks/rust/Cargo.toml
 (cd benchmarks/go && go build -trimpath -ldflags="-s -w" -o ../../build/bench-go .)

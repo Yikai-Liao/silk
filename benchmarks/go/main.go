@@ -309,7 +309,7 @@ func argument(i int) int {
 func main() {
 	workload, threads, samples, hashCount := argument(1), argument(3), argument(4), argument(5)
 	runtime.GOMAXPROCS(threads)
-	if workload == 4 || workload == 5 {
+	if workload == 4 || workload == 5 || workload == 9 {
 		check(syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: 65536, Max: 65536}))
 	}
 	for i := 0; i < samples; i++ {
@@ -318,6 +318,10 @@ func main() {
 			sample = cpu(workload, threads)
 		} else if workload == 7 {
 			sample = memory()
+		} else if workload == 8 {
+			sample = groupTop(threads)
+		} else if workload == 9 {
+			sample = fragmentedRPC()
 		} else {
 			sample = networking(workload, hashCount)
 		}

@@ -1,5 +1,7 @@
 #include <silk/silk.hpp>
 
+#include "support.hpp"
+
 #include <boost/asio.hpp>
 #include <liburing.h>
 #include <omp.h>
@@ -21,7 +23,6 @@
 #include <random>
 
 using namespace std::chrono_literals;
-using clock_type = std::chrono::steady_clock;
 namespace asio = boost::asio;
 
 constexpr auto w1_repeats = 100000u;
@@ -29,45 +30,9 @@ constexpr auto w4_cycles = 200000u;
 constexpr auto w5_per_flow = 128u;
 constexpr auto probe_per_flow = 128u;
 
-enum class engine { silk, tbb, taskflow, omp_static, omp_guided, asio, liburing, fork_pipe };
-
-struct measurement {
-    double primary;
-    double secondary = 0;
-    std::uint64_t checksum = 0;
-    std::size_t observations = 0;
-};
-
-static double nanoseconds(clock_type::time_point start) {
-    return std::chrono::duration<double, std::nano>(clock_type::now() - start).count();
-}
-
-static std::uint64_t mix(std::uint64_t x) noexcept {
-    x += UINT64_C(0x9e3779b97f4a7c15);
-    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
-    return x ^ (x >> 31);
-}
-
-[[gnu::noinline]] static std::uint64_t hashes(std::uint64_t value, unsigned n) noexcept {
-    for (unsigned i = 0; i < n; ++i) value = mix(value);
-    return value;
-}
-
-static void check(bool condition) {
-    if (!condition) std::abort();
-}
-
 template<class T>
 static void escape(const T& value) {
     asm volatile("" : : "g"(&value) : "memory");
-}
-
-static double percentile(std::vector<double> values, double p) {
-    check(!values.empty());
-    const auto i = static_cast<std::size_t>(std::ceil(p * values.size())) - 1;
-    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(i), values.end());
-    return values[i];
 }
 
 template<class T, class Map, class Bulk>
@@ -479,48 +444,6 @@ static float shard_sum(std::span<const float> input) {
 static float shard_kernel(silk::shm_span<const float> input) { return shard_sum(input.local()); }
 SILK_ISOLATED_KERNEL(shard_kernel);
 
-static bool pipe_copy(int fd, void* buffer, std::size_t bytes, bool write) {
-    auto* start = static_cast<char*>(buffer);
-    while (bytes) {
-        const auto done = write ? ::write(fd, start, bytes) : ::read(fd, start, bytes);
-        if (done < 0 && errno == EINTR) continue;
-        if (done <= 0) return false;
-        start += done;
-        bytes -= static_cast<std::size_t>(done);
-    }
-    return true;
-}
-
-static bool fork_worker(std::span<float> shard) {
-    int in[2];
-    int out[2];
-    check(::pipe2(in, O_CLOEXEC) == 0 && ::pipe2(out, O_CLOEXEC) == 0);
-    const auto pid = ::fork();
-    check(pid >= 0);
-    if (pid == 0) {
-        ::close(in[1]);
-        ::close(out[0]);
-        const struct rlimit limit{0, 0};
-        if (::setrlimit(RLIMIT_CORE, &limit) != 0 || ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) _exit(127);
-        std::array<float, 65536> input;
-        if (!pipe_copy(in[0], input.data(), shard.size_bytes(), false)) _exit(127);
-        auto output = shard_sum(input);
-        const bool ok = pipe_copy(out[1], &output, sizeof(output), true);
-        _exit(ok ? 0 : 127);
-    }
-    ::close(in[0]);
-    ::close(out[1]);
-    check(pipe_copy(in[1], shard.data(), shard.size_bytes(), true));
-    ::close(in[1]);
-    float result = 0;
-    const bool read = pipe_copy(out[0], &result, sizeof(result), false);
-    ::close(out[0]);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    check((read && result == shard.size()) || (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV));
-    return read;
-}
-
 static measurement isolated(engine which, unsigned threads) {
     constexpr auto n = 256u;
     constexpr auto width = 65536u;
@@ -549,10 +472,17 @@ static measurement isolated(engine which, unsigned threads) {
         std::vector<std::jthread> workers;
         for (unsigned lane = 0; lane < threads; ++lane) {
             workers.emplace_back([&] {
+                std::array<float, width> scratch;
                 for (;;) {
                     const auto i = next.fetch_add(1, std::memory_order_relaxed);
                     if (i >= n) break;
-                    if (fork_worker(buffer.local().subspan(i * width, width))) ++successes;
+                    auto outcome = fork_worker<float>(buffer.local().subspan(i * width, width), scratch, shard_sum);
+                    if (outcome) {
+                        check(*outcome == width && i != 7 && i != 101);
+                        ++successes;
+                    } else {
+                        check(i == 7 || i == 101);
+                    }
                 }
             });
         }
@@ -677,9 +607,10 @@ int main(int argc, char** argv) {
         name == "omp-guided" ? engine::omp_guided : name == "asio" ? engine::asio :
         name == "liburing" ? engine::liburing : engine::fork_pipe;
     if (which == engine::silk) {
-        silk::configure({.num_threads = threads, .min_grain = w == 3 ? 16u : 4096u});
+        const auto grain = w == 3 ? 16u : w >= 8 ? 4u : 4096u;
+        silk::configure({.num_threads = threads, .min_grain = grain});
     }
-    if (w == 4 || w == 5) {
+    if (w == 4 || w == 5 || w >= 9) {
         const struct rlimit limit{65536, 65536};
         check(::setrlimit(RLIMIT_NOFILE, &limit) == 0);
     }
@@ -691,7 +622,8 @@ int main(int argc, char** argv) {
     if (w == 7) memory(which, threads);
     for (int i = 0; i < runs; ++i) {
         const auto sample = w <= 3 ? cpu_work(w, which, taskflow.get()) :
-            w <= 5 ? networking(w, which, threads, hash_count) : isolated(which, threads);
+            w <= 5 ? networking(w, which, threads, hash_count) :
+            w == 6 ? isolated(which, threads) : run_scenario(w, which, threads, taskflow.get());
         std::cout << std::setprecision(12) << sample.primary << ',' << sample.secondary << ','
                   << sample.checksum << ',' << sample.observations << std::endl;
     }

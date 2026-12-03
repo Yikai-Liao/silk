@@ -1,3 +1,5 @@
+mod scenarios;
+
 use rayon::prelude::*;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -190,14 +192,19 @@ fn main() {
     if engine != "tokio" {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().unwrap();
     }
-    if workload <= 3 {
+    if workload <= 3 || workload == 8 {
         for _ in 0..samples {
-            let (a, b, c) = cpu(workload);
-            println!("{a:.12},{b:.12},{c},0");
+            let (a, b, c, observations) = if workload == 8 {
+                scenarios::group_top()
+            } else {
+                let (a, b, c) = cpu(workload);
+                (a, b, c, 0)
+            };
+            println!("{a:.12},{b:.12},{c},{observations}");
         }
         return;
     }
-    if workload == 4 || workload == 5 {
+    if workload == 4 || workload == 5 || workload == 9 {
         let limit = libc::rlimit { rlim_cur: 65536, rlim_max: 65536 };
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
     }
@@ -208,7 +215,12 @@ fn main() {
             memory().await;
         }
         for _ in 0..samples {
-            let (a, b, c, observed) = networking(workload, engine == "tokio-rayon", rounds).await;
+            let bridge = engine == "tokio-rayon";
+            let (a, b, c, observed) = if workload == 9 {
+                scenarios::fragmented_rpc(bridge).await
+            } else {
+                networking(workload, bridge, rounds).await
+            };
             println!("{a:.12},{b:.12},{c},{observed}");
         }
     });
