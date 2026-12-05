@@ -1,21 +1,38 @@
 #include <unipar/unipar.hpp>
 
 #include "support.hpp"
+#include "std_coro.hpp"
 
+#if __has_include(<boost/asio.hpp>)
+#define UNIPAR_BENCH_HAS_ASIO 1
 #include <boost/asio.hpp>
+namespace asio = boost::asio;
+#endif
+
+#if defined(__linux__) && __has_include(<liburing.h>)
+#define UNIPAR_BENCH_HAS_URING 1
 #include <liburing.h>
+#endif
+
+#if defined(_OPENMP)
 #include <omp.h>
-#include <sys/prctl.h>
-#include <sys/resource.h>
+#endif
+
+#if __has_include(<oneapi/tbb/parallel_reduce.h>)
+#define UNIPAR_BENCH_HAS_TBB 1
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/global_control.h>
 #include <oneapi/tbb/parallel_reduce.h>
+#endif
+
+#if __has_include(<taskflow/algorithm/reduce.hpp>)
+#define UNIPAR_BENCH_HAS_TASKFLOW 1
 #include <taskflow/algorithm/reduce.hpp>
+#endif
 
 #include <barrier>
 #include <charconv>
 #include <cmath>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <latch>
@@ -23,8 +40,8 @@
 #include <random>
 
 using namespace std::chrono_literals;
-namespace asio = boost::asio;
 
+constexpr auto w0_tasks = 50000u;
 constexpr auto w1_repeats = 100000u;
 constexpr auto w4_cycles = 200000u;
 constexpr auto w5_per_flow = 128u;
@@ -35,20 +52,72 @@ static void escape(const T& value) {
     asm volatile("" : : "g"(&value) : "memory");
 }
 
+struct unipar_yield {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) const { unipar::detail::executor::post(h); }
+    void await_resume() const noexcept {}
+};
+
+static unipar::flow<std::uint64_t> unipar_coro_leaf(std::uint64_t x) {
+    co_await unipar_yield{};
+    co_return mix(x);
+}
+
+static unipar::flow<std::uint64_t> unipar_coro_step(std::uint64_t x) {
+    const auto a = co_await unipar_coro_leaf(x);
+    co_return co_await unipar_coro_leaf(a ^ UINT64_C(0x55aa55aa));
+}
+
+static std_coro::task<std::uint64_t> std_coro_leaf(std::uint64_t x) {
+    co_await std_coro::yield_awaitable{};
+    co_return mix(x);
+}
+
+static std_coro::task<std::uint64_t> std_coro_step(std::uint64_t x) {
+    const auto a = co_await std_coro_leaf(x);
+    co_return co_await std_coro_leaf(a ^ UINT64_C(0x55aa55aa));
+}
+
+static measurement coro_micro(engine which, std_coro::runtime* coro_rt) {
+    std::vector<std::uint64_t> results(w0_tasks, 0);
+    const auto start = clock_type::now();
+    if (which == engine::unipar) {
+        auto lane = [&](std::size_t i) -> unipar::flow<> {
+            results[i] = co_await unipar_coro_step(i);
+        };
+        check(unipar::run(unipar::detail::lanes(lane, w0_tasks)).has_value());
+    } else {
+        check(which == engine::std_coro && coro_rt != nullptr);
+        coro_rt->block_on_lanes(w0_tasks, [&](std::size_t i) -> std_coro::task<void> {
+            results[i] = co_await std_coro_step(i);
+        });
+    }
+    const auto elapsed = nanoseconds(start);
+    std::uint64_t checksum = 0;
+    for (auto v : results) checksum += v;
+    return {elapsed / w0_tasks, 1e9 * w0_tasks / elapsed, checksum, w0_tasks};
+}
+
 template<class T, class Map, class Bulk>
-T cpu_reduce(engine which, tf::Executor* taskflow, std::size_t n,
+T cpu_reduce(engine which, tf::Executor* taskflow, std_coro::runtime* coro_rt, std::size_t n,
              std::size_t grain, const Map& map, const Bulk& bulk) {
+    (void)taskflow;
     switch (which) {
         case engine::unipar:
             return unipar::par(std::views::iota(std::size_t{0}, n)).map(map).sum();
+        case engine::std_coro:
+            check(coro_rt != nullptr);
+            return std_coro::parallel_reduce<T>(*coro_rt, n, grain, bulk);
+#if defined(UNIPAR_BENCH_HAS_TBB)
         case engine::tbb:
             return tbb::parallel_reduce(tbb::blocked_range<std::size_t>(0, n, grain), T{},
                 [&](const auto& range, T sum) { return sum + bulk(range.begin(), range.end()); },
                 std::plus<T>{});
+#endif
+#if defined(UNIPAR_BENCH_HAS_TASKFLOW)
         case engine::taskflow: {
             T sum{};
             tf::Taskflow graph;
-            // Independent tiles allow the bulk loop to use the compiler's SIMD reduction.
             graph.transform_reduce(std::views::iota(std::size_t{}, (n + grain - 1) / grain).begin(),
                                    std::views::iota(std::size_t{}, (n + grain - 1) / grain).end(),
                                    sum, std::plus<T>{}, [&](std::size_t tile) {
@@ -57,6 +126,8 @@ T cpu_reduce(engine which, tf::Executor* taskflow, std::size_t n,
             taskflow->run(graph).get();
             return sum;
         }
+#endif
+#if defined(_OPENMP)
         case engine::omp_static: {
             T sum{};
             #pragma omp parallel for schedule(static) reduction(+:sum) if(n > grain)
@@ -69,19 +140,22 @@ T cpu_reduce(engine which, tf::Executor* taskflow, std::size_t n,
             for (std::size_t i = 0; i < n; i += grain) sum += bulk(i, std::min(n, i + grain));
             return sum;
         }
+#endif
         default:
             std::abort();
     }
 }
 
-static measurement cpu_work(int workload, engine which, tf::Executor* taskflow) {
+static measurement cpu_work(int workload, engine which, tf::Executor* taskflow, std_coro::runtime* coro_rt) {
     if (workload == 1) {
         std::vector<float> x(512);
         for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i % 17) / 16;
         const auto each = [&](std::size_t i) { return x[i] * x[i]; };
         const auto bulk = [&](std::size_t lo, std::size_t hi) {
             float total = 0;
+#if defined(_OPENMP)
             #pragma omp simd reduction(+:total)
+#endif
             for (auto i = lo; i < hi; ++i) total += x[i] * x[i];
             return total;
         };
@@ -90,8 +164,9 @@ static measurement cpu_work(int workload, engine which, tf::Executor* taskflow) 
         double total = 0;
         for (unsigned i = 0; i < w1_repeats; ++i) {
             escape(x[0]);
-            auto value = which == engine::unipar ? unipar::par(x).map(unipar::square).sum()
-                                               : cpu_reduce<float>(which, taskflow, x.size(), x.size(), each, bulk);
+            auto value = which == engine::unipar
+                ? unipar::par(x).map(unipar::square).sum()
+                : cpu_reduce<float>(which, taskflow, coro_rt, x.size(), x.size(), each, bulk);
             total += value;
         }
         const auto elapsed = nanoseconds(start);
@@ -107,14 +182,22 @@ static measurement cpu_work(int workload, engine which, tf::Executor* taskflow) 
         }
         const auto each = [&](std::size_t i) { return x[i] * y[i]; };
         const auto bulk = [&](std::size_t lo, std::size_t hi) {
-            float total = 0;
-            #pragma omp simd reduction(+:total)
-            for (auto i = lo; i < hi; ++i) total += x[i] * y[i];
-            return total;
+            float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            std::size_t i = lo;
+            for (; i + 4 <= hi; i += 4) {
+                s0 += x[i] * y[i];
+                s1 += x[i + 1] * y[i + 1];
+                s2 += x[i + 2] * y[i + 2];
+                s3 += x[i + 3] * y[i + 3];
+            }
+            float tail = 0;
+            for (; i < hi; ++i) tail += x[i] * y[i];
+            return (s0 + s1) + (s2 + s3) + tail;
         };
         const auto start = clock_type::now();
-        const auto sum = which == engine::unipar ? unipar::dot<float>(x, y) :
-                         cpu_reduce<float>(which, taskflow, n, 65536, each, bulk);
+        const auto sum = which == engine::unipar
+            ? unipar::dot<float>(x, y)
+            : cpu_reduce<float>(which, taskflow, coro_rt, n, 65536, each, bulk);
         const auto elapsed = nanoseconds(start);
         check(std::abs(static_cast<double>(sum) - 3145727.8125) <= 2.0);
         return {elapsed / 1e6, 2.0 * n * sizeof(float) / elapsed, static_cast<std::uint64_t>(sum)};
@@ -136,7 +219,7 @@ static measurement cpu_work(int workload, engine which, tf::Executor* taskflow) 
         return total;
     };
     const auto start = clock_type::now();
-    const auto sum = cpu_reduce<std::uint64_t>(which, taskflow, n, 16, each, bulk);
+    const auto sum = cpu_reduce<std::uint64_t>(which, taskflow, coro_rt, n, 16, each, bulk);
     return {nanoseconds(start) / 1e6, 0, sum};
 }
 
@@ -170,7 +253,7 @@ struct io_work {
         connections = std::make_unique<connection[]>(count);
         for (std::size_t i = 0; i < count; ++i) {
             auto& link = connections[i];
-            check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, link.fd.data()) == 0);
+            make_socketpair(link.fd.data());
             link.probe = i >= load_streams;
             link.turns = kind == 4 ? w4_cycles / count + (i < w4_cycles % count) :
                          link.probe ? probe_per_flow : w5_per_flow;
@@ -259,8 +342,38 @@ static unipar::flow<> unipar_endpoint(io_work* work, std::size_t task) {
     if (!server) work->client_finished(link);
 }
 
+static std_coro::task<void> std_coro_endpoint(io_work* work, std::size_t task) {
+    auto& link = work->connections[task / 2];
+    const bool server = task % 2 != 0;
+    const auto fd = link.fd[server];
+    std::array<std::byte, 128> buffer{};
+    const auto req = std::span(buffer).first(work->request_bytes(link));
+    const auto reply = std::span<const std::byte>(buffer).first(64);
+    for (std::size_t i = 0; i < link.turns; ++i) {
+        if (server) {
+            check(co_await std_coro::read_exact(fd, req));
+            if (work->needs_compute(link)) {
+                const auto seed = buffer.front();
+                buffer.front() = co_await std_coro::compute(
+                    [work, seed] { return work->response_marker(seed); });
+            }
+            check(co_await std_coro::write_all(fd, reply));
+        } else {
+            if (link.probe) co_await std_coro::sleep_for(1ms);
+            buffer[0] = static_cast<std::byte>(i);
+            const auto measured = work->measure(link);
+            const auto started = clock_type::now();
+            check(co_await std_coro::write_all(fd, std::span<const std::byte>(req)));
+            check(co_await std_coro::read_exact(fd, std::span(buffer).first(64)));
+            work->recorded(link, i, buffer[0], started, measured);
+        }
+    }
+    if (!server) work->client_finished(link);
+}
+
+#if defined(UNIPAR_BENCH_HAS_ASIO)
 static asio::awaitable<void> asio_endpoint(io_work* work, std::size_t task,
-                                          asio::posix::stream_descriptor socket) {
+                                           asio::posix::stream_descriptor socket) {
     auto& link = work->connections[task / 2];
     const bool server = task % 2 != 0;
     std::array<std::byte, 128> buffer{};
@@ -287,7 +400,9 @@ static asio::awaitable<void> asio_endpoint(io_work* work, std::size_t task,
     }
     if (!server) work->client_finished(link);
 }
+#endif
 
+#if defined(UNIPAR_BENCH_HAS_URING)
 struct ring_endpoint {
     connection* link;
     bool server;
@@ -394,14 +509,24 @@ public:
         }
     }
 };
+#endif
 
-static measurement networking(int workload, engine which, unsigned threads, unsigned hash_count) {
+static measurement networking(int workload, engine which, unsigned threads, unsigned hash_count,
+                              std_coro::runtime* coro_rt) {
+    (void)threads;
     io_work work(workload, hash_count);
     if (which == engine::unipar) {
         auto endpoint = [&](std::size_t i) { return unipar_endpoint(&work, i); };
         (void)unipar::io::backend();
         work.start = clock_type::now();
         check(unipar::run(unipar::detail::lanes(endpoint, work.count * 2, 2)).has_value());
+    } else if (which == engine::std_coro) {
+        check(coro_rt != nullptr);
+        work.start = clock_type::now();
+        coro_rt->block_on_lanes(work.count * 2, [&](std::size_t i) {
+            return std_coro_endpoint(&work, i);
+        });
+#if defined(UNIPAR_BENCH_HAS_ASIO)
     } else if (which == engine::asio) {
         asio::io_context context(threads);
         auto keep_open = asio::make_work_guard(context);
@@ -411,10 +536,12 @@ static measurement networking(int workload, engine which, unsigned threads, unsi
         for (std::size_t i = 0; i < work.count * 2; ++i) {
             const auto fd = std::exchange(work.connections[i / 2].fd[i % 2], -1);
             asio::co_spawn(context, asio_endpoint(&work, i, asio::posix::stream_descriptor(context, fd)),
-                            [](std::exception_ptr failure) { if (failure) std::rethrow_exception(failure); });
+                           [](std::exception_ptr failure) { if (failure) std::rethrow_exception(failure); });
         }
         keep_open.reset();
-    } else {
+#endif
+#if defined(UNIPAR_BENCH_HAS_URING)
+    } else if (which == engine::liburing) {
         std::vector<std::unique_ptr<ring_runner>> rings;
         for (unsigned i = 0; i < threads; ++i) {
             rings.push_back(std::make_unique<ring_runner>(work, i, threads));
@@ -427,6 +554,9 @@ static measurement networking(int workload, engine which, unsigned threads, unsi
         });
         work.start = clock_type::now();
         gate.arrive_and_wait();
+#endif
+    } else {
+        std::abort();
     }
     return work.statistics();
 }
@@ -437,7 +567,9 @@ static float shard_sum(std::span<const float> input) {
         std::raise(SIGSEGV);
     }
     float sum = 0;
+#if defined(_OPENMP)
     #pragma omp simd reduction(+:sum)
+#endif
     for (std::size_t i = 0; i < input.size(); ++i) sum += input[i];
     return sum;
 }
@@ -489,25 +621,18 @@ static measurement isolated(engine which, unsigned threads) {
         }
         workers.clear();
         survived = successes;
-        // fork-pipe samples run in independent processes.
     }
     const auto elapsed = nanoseconds(start);
     check(survived == 254);
     return {elapsed / 1e6, 100.0 * survived / n, survived};
 }
 
-static std::int64_t rss() {
-    std::ifstream status("/proc/self/status");
-    for (std::string line; std::getline(status, line);) {
-        if (line.starts_with("VmRSS:")) return std::stoll(line.substr(6)) * 1024;
-    }
-    std::abort();
-}
-
-[[noreturn]] static void memory(engine which, unsigned threads) {
+[[noreturn]] static void memory(engine which, unsigned threads, std_coro::runtime* coro_rt) {
+    (void)threads;
     constexpr auto count = 50000;
     std::latch registered(count);
     std::int64_t baseline = 0;
+#if defined(UNIPAR_BENCH_HAS_URING)
     if (which == engine::liburing) {
         std::vector<io_uring> rings(threads);
         for (auto& ring : rings) {
@@ -519,7 +644,7 @@ static std::int64_t rss() {
             check(io_uring_wait_cqe(&ring, &completed) == 0);
             io_uring_cqe_seen(&ring, completed);
         }
-        baseline = rss();
+        baseline = current_rss();
         std::vector<__kernel_timespec> timers(count, {3600, 0});
         for (unsigned i = 0; i < threads; ++i) {
             auto& ring = rings[i];
@@ -538,13 +663,14 @@ static std::int64_t rss() {
             if (staged) check(io_uring_submit(&ring) == staged);
         }
         std::this_thread::sleep_for(100ms);
-        std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
+        std::cout << std::setprecision(12) << (current_rss() - baseline) / static_cast<double>(count)
                   << ",0," << count << ',' << count << ",0,0" << std::endl;
         std::_Exit(0);
     }
+#endif
     if (which == engine::unipar) {
         check(unipar::run(unipar::io::sleep_for(1ms)).has_value());
-        baseline = rss();
+        baseline = current_rss();
         auto timer = [&](std::size_t) -> unipar::flow<> {
             registered.count_down();
             co_await unipar::co::sleep_for(1h);
@@ -552,12 +678,27 @@ static std::int64_t rss() {
         std::thread driver([&] { (void)unipar::run(unipar::detail::lanes(timer, count)); });
         driver.detach();
         registered.wait();
-    } else {
+    } else if (which == engine::std_coro) {
+        check(coro_rt != nullptr);
+        coro_rt->block_on_lanes(1, [](std::size_t) -> std_coro::task<void> {
+            co_await std_coro::sleep_for(1ms);
+        });
+        baseline = current_rss();
+        std::thread driver([&] {
+            coro_rt->block_on_lanes(count, [&](std::size_t) -> std_coro::task<void> {
+                registered.count_down();
+                co_await std_coro::sleep_for(1h);
+            });
+        });
+        driver.detach();
+        registered.wait();
+#if defined(UNIPAR_BENCH_HAS_ASIO)
+    } else if (which == engine::asio) {
         asio::io_context context;
         auto guard = asio::make_work_guard(context);
         std::vector<std::jthread> workers;
         for (unsigned i = 0; i < threads; ++i) workers.emplace_back([&] { context.run(); });
-        baseline = rss();
+        baseline = current_rss();
         for (int i = 0; i < count; ++i) {
             asio::co_spawn(context, [&]() -> asio::awaitable<void> {
                 asio::steady_timer timer(co_await asio::this_coro::executor);
@@ -567,13 +708,12 @@ static std::int64_t rss() {
             }, asio::detached);
         }
         registered.wait();
-        std::this_thread::sleep_for(100ms);
-        std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
-                  << ",0," << count << ',' << count << ",0,0" << std::endl;
-        std::_Exit(0);
+#endif
+    } else {
+        std::abort();
     }
     std::this_thread::sleep_for(100ms);
-    std::cout << std::setprecision(12) << (rss() - baseline) / static_cast<double>(count)
+    std::cout << std::setprecision(12) << (current_rss() - baseline) / static_cast<double>(count)
               << ",0," << count << ',' << count << ",0,0" << std::endl;
     std::_Exit(0);
 }
@@ -603,28 +743,45 @@ int main(int argc, char** argv) {
     const auto threads = static_cast<unsigned>(std::stoul(argv[3]));
     const auto runs = std::stoi(argv[4]);
     const auto hash_count = static_cast<unsigned>(std::stoul(argv[5]));
-    const auto which = (name == "unipar" || name == "silk") ? engine::unipar : name == "tbb" ? engine::tbb :
-        name == "taskflow" ? engine::taskflow : name == "omp-static" ? engine::omp_static :
-        name == "omp-guided" ? engine::omp_guided : name == "asio" ? engine::asio :
+    const auto which = (name == "unipar" || name == "silk") ? engine::unipar :
+        name == "std-coro" ? engine::std_coro :
+        name == "tbb" ? engine::tbb :
+        name == "taskflow" ? engine::taskflow :
+        name == "omp-static" ? engine::omp_static :
+        name == "omp-guided" ? engine::omp_guided :
+        name == "asio" ? engine::asio :
         name == "liburing" ? engine::liburing : engine::fork_pipe;
     if (which == engine::unipar) {
         const auto grain = w == 3 ? 1u : w == 8 ? 2u : 4096u;
         unipar::configure({.num_threads = threads, .min_grain = grain});
     }
     if (w == 4 || w == 5 || w >= 9) {
-        const struct rlimit limit{65536, 65536};
-        check(::setrlimit(RLIMIT_NOFILE, &limit) == 0);
+        raise_nofile_limit();
     }
+#if defined(_OPENMP)
     omp_set_dynamic(0);
     omp_set_num_threads(static_cast<int>(threads));
+#endif
+#if defined(UNIPAR_BENCH_HAS_TBB)
     tbb::global_control tbb_limit(tbb::global_control::max_allowed_parallelism, threads);
+#endif
+    tf::Executor* taskflow_ptr = nullptr;
+#if defined(UNIPAR_BENCH_HAS_TASKFLOW)
     std::unique_ptr<tf::Executor> taskflow;
-    if (which == engine::taskflow) taskflow = std::make_unique<tf::Executor>(threads);
-    if (w == 7) memory(which, threads);
+    if (which == engine::taskflow) {
+        taskflow = std::make_unique<tf::Executor>(threads);
+        taskflow_ptr = taskflow.get();
+    }
+#endif
+    std::unique_ptr<std_coro::runtime> coro_rt;
+    if (which == engine::std_coro) coro_rt = std::make_unique<std_coro::runtime>(threads);
+    if (w == 7) memory(which, threads, coro_rt.get());
     for (int i = 0; i < runs; ++i) {
-        const auto sample = w <= 3 ? cpu_work(w, which, taskflow.get()) :
-            w <= 5 ? networking(w, which, threads, hash_count) :
-            w == 6 ? isolated(which, threads) : run_scenario(w, which, threads, taskflow.get());
+        const auto sample = w == 0 ? coro_micro(which, coro_rt.get()) :
+            w <= 3 ? cpu_work(w, which, taskflow_ptr, coro_rt.get()) :
+            w <= 5 ? networking(w, which, threads, hash_count, coro_rt.get()) :
+            w == 6 ? isolated(which, threads) :
+            run_scenario(w, which, threads, taskflow_ptr, coro_rt.get());
         std::cout << std::setprecision(12) << sample.primary << ',' << sample.secondary << ','
                   << sample.checksum << ',' << sample.observations << ',' << sample.credit_stalls << ','
                   << sample.peak_in_flight << std::endl;

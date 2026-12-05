@@ -269,6 +269,7 @@ public:
         unsigned aff_head = 0;
         unsigned aff_tail = 0;
         unsigned deque_cadence = 0;
+        unsigned compute_cadence = 0;
 
         [[nodiscard]] unsigned aff_size() const noexcept { return aff_tail - aff_head; }
         [[nodiscard]] bool has_aff() const noexcept { return aff_head != aff_tail; }
@@ -349,7 +350,7 @@ private:
         }
         ctx.lifo_streak = 0;
 
-        if (((++ctx.deque_cadence & 3u) == 0u) && ctx.local_deque && !ctx.local_deque->empty()) {
+        if (((++ctx.deque_cadence & 7u) == 0u) && ctx.local_deque && !ctx.local_deque->empty()) {
             if (const auto item = ctx.local_deque->pop()) return item;
         }
         if (const auto item = ctx.pop_aff()) return item;
@@ -449,7 +450,7 @@ private:
                 execute_item(item);
                 ++gen_ticks;
 
-                if ((gen_ticks & 15u) == 0u) {
+                if ((gen_ticks & 7u) == 0u) {
                     const auto dl = my_shard.poller->next_timer_deadline_ns();
                     const bool has_kern = my_shard.poller->has_kernel_work();
                     if (dl != no_deadline_ns || has_kern) {
@@ -540,7 +541,7 @@ private:
     void wake_shard_if_parked(unsigned target) noexcept {
         if (target < 64u) {
             const std::uint64_t bit = std::uint64_t{1} << target;
-            if ((idle_mask_.load(std::memory_order_seq_cst) & bit) != 0) {
+            if ((idle_mask_.load(std::memory_order_relaxed) & bit) != 0) {
                 if (idle_mask_.fetch_and(~bit, std::memory_order_acq_rel) & bit) {
                     shards_[target]->poller->wake();
                     return;
@@ -624,12 +625,16 @@ public:
         auto& s = *shards_[tls_->shard_index];
         const auto dl = s.poller->next_timer_deadline_ns();
         if (dl != no_deadline_ns && now_ns() >= dl) {
-            (void)s.poller->sweep_timers(tls_->shard_index);
+            if (s.poller->sweep_timers(tls_->shard_index) > 0) {
+                return false;
+            }
         }
-        if (!s.deque.empty() &&
-            (idle_mask_.load(std::memory_order_relaxed) != 0 ||
-             extra_idle_.load(std::memory_order_relaxed) != 0)) {
-            wake_one_idle();
+        if (idle_mask_.load(std::memory_order_relaxed) != 0 ||
+            extra_idle_.load(std::memory_order_relaxed) != 0) {
+            return false;
+        }
+        if (tls_->has_aff() || !s.mailbox.empty()) {
+            return false;
         }
         return true;
     }
@@ -648,6 +653,10 @@ public:
     }
 
     void wake_one_idle() noexcept {
+        if (idle_mask_.load(std::memory_order_relaxed) == 0 &&
+            extra_idle_.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
         std::uint64_t mask = idle_mask_.load(std::memory_order_seq_cst);
         while (mask != 0) {
             const unsigned idx = static_cast<unsigned>(std::countr_zero(mask));

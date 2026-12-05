@@ -25,6 +25,31 @@ fn hashes(mut value: u64, n: u32) -> u64 {
     value
 }
 
+async fn coro_chain_leaf(x: u64) -> u64 {
+    tokio::task::yield_now().await;
+    mix(x)
+}
+
+async fn coro_chain_step(x: u64) -> u64 {
+    let a = coro_chain_leaf(x).await;
+    coro_chain_leaf(a ^ 0x55aa55aa).await
+}
+
+async fn coro_micro() -> (f64, f64, u64, usize) {
+    const TASKS: usize = 50_000;
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(TASKS);
+    for i in 0..TASKS {
+        handles.push(tokio::spawn(coro_chain_step(i as u64)));
+    }
+    let mut checksum = 0u64;
+    for h in handles {
+        checksum = checksum.wrapping_add(h.await.unwrap());
+    }
+    let elapsed_ns = start.elapsed().as_nanos() as f64;
+    (elapsed_ns / TASKS as f64, 1e9 * TASKS as f64 / elapsed_ns, checksum, TASKS)
+}
+
 fn cpu(workload: u32) -> (f64, f64, u64) {
     match workload {
         1 => {
@@ -74,11 +99,60 @@ fn cpu(workload: u32) -> (f64, f64, u64) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn rss() -> i64 {
     std::fs::read_to_string("/proc/self/status").unwrap().lines().find_map(|line| {
         line.strip_prefix("VmRSS:").map(|value| value.split_whitespace().next().unwrap()
                                       .parse::<i64>().unwrap() * 1024)
     }).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn rss() -> i64 {
+    #[repr(C)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [u32; 2],
+        system_time: [u32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut MachTaskBasicInfo,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    let kr = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, info.as_mut_ptr(), &mut count) };
+    assert_eq!(kr, 0);
+    unsafe { info.assume_init().resident_size as i64 }
+}
+
+fn raise_nofile_limit() {
+    unsafe {
+        let mut cur = std::mem::MaybeUninit::<libc::rlimit>::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, cur.as_mut_ptr()) == 0 {
+            let mut lim = cur.assume_init();
+            let cap: libc::rlim_t = if cfg!(target_os = "macos") { 10240 } else { 65536 };
+            let target = if lim.rlim_max == libc::RLIM_INFINITY {
+                cap
+            } else {
+                lim.rlim_max.min(cap)
+            };
+            if lim.rlim_cur < target {
+                lim.rlim_cur = target;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+            }
+        }
+    }
 }
 
 async fn memory() -> ! {
@@ -192,7 +266,7 @@ fn main() {
     if engine != "tokio" {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().unwrap();
     }
-    if workload <= 3 || workload == 8 {
+    if (1..=3).contains(&workload) || workload == 8 {
         for _ in 0..samples {
             let (a, b, c, observations) = if workload == 8 {
                 scenarios::group_top()
@@ -205,8 +279,7 @@ fn main() {
         return;
     }
     if workload == 4 || workload == 5 || workload == 9 {
-        let limit = libc::rlimit { rlim_cur: 65536, rlim_max: 65536 };
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        raise_nofile_limit();
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads)
         .enable_all().build().unwrap();
@@ -216,7 +289,9 @@ fn main() {
         }
         for _ in 0..samples {
             let bridge = engine == "tokio-rayon";
-            let (a, b, c, observed) = if workload == 9 {
+            let (a, b, c, observed) = if workload == 0 {
+                coro_micro().await
+            } else if workload == 9 {
                 scenarios::fragmented_rpc(bridge).await
             } else {
                 networking(workload, bridge, rounds).await

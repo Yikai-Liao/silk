@@ -9,10 +9,8 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -44,6 +42,33 @@ func hashes(x uint64, iterations int) uint64 {
 		x = mix(x)
 	}
 	return x
+}
+
+func coroLeaf(x uint64) uint64 {
+	runtime.Gosched()
+	return mix(x)
+}
+
+func coroMicro() measurement {
+	const tasks = 50000
+	results := make([]uint64, tasks)
+	var wg sync.WaitGroup
+	wg.Add(tasks)
+	start := time.Now()
+	for i := 0; i < tasks; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			a := coroLeaf(uint64(idx))
+			results[idx] = coroLeaf(a ^ 0x55aa55aa)
+		}(i)
+	}
+	wg.Wait()
+	elapsed := float64(time.Since(start).Nanoseconds())
+	var checksum uint64
+	for _, v := range results {
+		checksum += v
+	}
+	return measurement{elapsed / tasks, 1e9 * tasks / elapsed, checksum, tasks}
 }
 
 func tiled[T float32 | uint64](length, grain, threads int, work func(int, int) T) T {
@@ -106,9 +131,14 @@ func cpu(workload, threads int) measurement {
 			var partial [8]float32
 			a, b := x[first:last], y[first:last]
 			for i := 0; i < len(a); i += 8 {
-				for k := 0; k < 8; k++ {
-					partial[k] += a[i+k] * b[i+k]
-				}
+				partial[0] += a[i+0] * b[i+0]
+				partial[1] += a[i+1] * b[i+1]
+				partial[2] += a[i+2] * b[i+2]
+				partial[3] += a[i+3] * b[i+3]
+				partial[4] += a[i+4] * b[i+4]
+				partial[5] += a[i+5] * b[i+5]
+				partial[6] += a[i+6] * b[i+6]
+				partial[7] += a[i+7] * b[i+7]
 			}
 			var total float32
 			for _, value := range partial {
@@ -176,8 +206,7 @@ func networking(workload, hashCount int) measurement {
 	}
 	links := make([]connection, count)
 	for i := range links {
-		fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
-		check(err)
+		fds := makeSocketpair()
 		links[i] = connection{left: openSocket(fds[0]), right: openSocket(fds[1])}
 	}
 	var expected [256]byte
@@ -270,23 +299,10 @@ func networking(workload, hashCount int) measurement {
 	return measurement{float64(total) / elapsed, samples[int(math.Ceil(float64(len(samples))*p))-1], uint64(total), len(samples)}
 }
 
-func rss() int64 {
-	status, err := os.ReadFile("/proc/self/status")
-	check(err)
-	for _, line := range strings.Split(string(status), "\n") {
-		if strings.HasPrefix(line, "VmRSS:") {
-			value, err := strconv.ParseInt(strings.Fields(line)[1], 10, 64)
-			check(err)
-			return value * 1024
-		}
-	}
-	panic("VmRSS missing")
-}
-
 func memory() measurement {
 	const count = 50000
 	time.Sleep(time.Millisecond)
-	before := rss()
+	before := currentRSS()
 	var registered sync.WaitGroup
 	registered.Add(count)
 	for i := 0; i < count; i++ {
@@ -297,7 +313,7 @@ func memory() measurement {
 	}
 	registered.Wait()
 	time.Sleep(100 * time.Millisecond)
-	return measurement{float64(rss()-before) / count, 0, count, count}
+	return measurement{float64(currentRSS()-before) / count, 0, count, count}
 }
 
 func argument(i int) int {
@@ -310,11 +326,13 @@ func main() {
 	workload, threads, samples, hashCount := argument(1), argument(3), argument(4), argument(5)
 	runtime.GOMAXPROCS(threads)
 	if workload == 4 || workload == 5 || workload == 9 {
-		check(syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: 65536, Max: 65536}))
+		raiseNofileLimit()
 	}
 	for i := 0; i < samples; i++ {
 		var sample measurement
-		if workload <= 3 {
+		if workload == 0 {
+			sample = coroMicro()
+		} else if workload <= 3 {
 			sample = cpu(workload, threads)
 		} else if workload == 7 {
 			sample = memory()

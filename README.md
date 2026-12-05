@@ -2,8 +2,8 @@
 
 MIT 许可的 C++20 统一并行计算与平台无关无栈异步 I/O 引擎，采用 **M+N 编译态深模块内核（`libunipar.a`）+ 零系统头/零 Highway 污染超薄公共头文件（`include/unipar/unipar.hpp`）** 架构，同时提供一键合并的单头文件 `unipar.hpp` 分发形式。
 
-- **单一平台无关内核，零 `io_uring` 锁死**：仅硬件并行依赖标准系统线程（`std::thread`），协程异步流式 I/O 基于统一非阻塞状态机、三阶代差推测式用户态完成流水线与轻量级分片就绪/完成原语（macOS/BSD `kqueue`、Linux `epoll`、Windows `IOCP`、POSIX `poll`），在跨平台保持一致的 SOTA 吞吐与亚毫秒尾延迟。
-- **点号优先（Dot-First）与管道（`|`）等价互操作**：数据并行（SIMD 归约、内积、重尾分片窃取）、无栈协程流协议（`flow<T>`、零子帧分配 `io::op<T>`、内联协作 `co::compute`）与崩溃隔离共享内存进程池（`shm_buffer` + `isolated<&kernel>()`）共享同一调度与错误代数。
+- **单一平台无关内核，零 `io_uring` 锁死**：仅硬件并行依赖标准系统线程（`std::thread`），协程异步流式 I/O 基于统一非阻塞状态机、三阶代差推测式用户态完成流水线与轻量级分片就绪/完成原语（macOS/BSD `kqueue`、Linux `epoll`、Windows `IOCP`、POSIX `poll`），在跨平台保持一致的 SOTA 吞吐与尾延迟。
+- **点号优先（Dot-First）与管道（`|`）等价互操作**：数据并行（SIMD 归约、内积、重尾分片窃取）、无栈协程流协议（`flow<T>`、零子帧分配 `io::op<T>`、协作计算卸载 `co::compute`）与崩溃隔离共享内存进程池（`shm_buffer` + `isolated<&kernel>()`）共享同一调度与错误代数。
 
 ```cpp
 #include <unipar/unipar.hpp>
@@ -27,24 +27,32 @@ unipar::flow<> read_message(unipar::native_handle fd) {
 }
 ```
 
-`unipar::run` 等待完整协议（含取消传播与协程帧回收）并返回 `result`。普通 `co_await` 自动沿调用链零分配传播 `unipar::error`，`unipar::attempt` 将错误捕获为局部 `result`。`io::socket_ref{fd}` 启用直通非阻塞 socket 快速路径，`io::read_then_write` / `io::write_then_read` 与 `co::read_then_write` / `co::write_then_read` 在单次等待描述符内完成双阶段收发。`co::compute(fn)` 在工作线程上协作唤醒空闲窃取者后直接在寄存器内联执行，避免跨核缓存搬运。
+`unipar::run` 等待完整协议（含取消传播与协程帧回收）并返回 `result`。普通 `co_await` 自动沿调用链零分配传播 `unipar::error`，`unipar::attempt` 将错误捕获为局部 `result`。`io::socket_ref{fd}` 启用直通非阻塞 socket 快速路径，`io::read_then_write` / `io::write_then_read` 与 `co::read_then_write` / `co::write_then_read` 在单次等待描述符内完成双阶段收发。`co::compute(fn)` 在无排队压力时直接内联执行，在存在并发 I/O 或到期定时器时自动卸载至可窃取 SPMC 队列并在完成后按原点亲和恢复。
 
 通过 `UNIPAR_ISOLATED_KERNEL(kernel)` 注册崩溃隔离开销分摊内核，在 `main` 入口调用 `if (auto code = unipar::worker_main(argc, argv)) return *code;`，随后即可通过 `unipar::par(shards).isolated<&kernel>().collect()` 在零拷贝共享内存（`unipar::shm_buffer<T>` / `unipar::shm_span<const T>`）上执行单轮次批量隔离计算，子进程崩溃（如 `SIGSEGV`）自动隔离为 `fault_kind::worker_crashed` 并拉起替补进程。
 
-## Apple M4 同机实测（8 线程，macOS `arm64`，`kqueue` 后端）
+## Apple M4 同机交错实测（8 线程，macOS `arm64`，`kqueue` 后端，零 `io_uring`）
 
-编译环境：AppleClang 21 (`-O3 -mcpu=native`)、Go `1.27.1 darwin/arm64`、GCC 16 (`-O3 -mcpu=native -fopenmp`)。
+编译环境：AppleClang 21 (`-std=c++2b -O3 -mcpu=native`)、Rust `1.100.1` (`RUSTFLAGS="-C target-cpu=native"`, `rayon 1.12.0`, `tokio 1.54.1`)、Go `1.27.1 darwin/arm64`、GCC `16.2.0` (`-O3 -mcpu=native -fopenmp`)。所有框架在同一二进制参数契约与交错采样（Interleaved Blocks，9 次正式采样取 Median / P95）下严格核对 64 位结果校验和；`std-coro` 基线见 `benchmarks/cpp/std_coro.hpp`（纯 C++20 `<coroutine>` 对称转移 + `std::jthread` + `std::latch` + 分片 `kqueue`）。
 
-| 负载场景 | `unipar` v4 (`kqueue`) | 重构前基线 (v3.1) | Go 1.27.1 | GCC-16 OpenMP |
-| :--- | :--- | :--- | :--- | :--- |
-| **W1** `512 float` 平方归约 | **`17.5–18.9 ns/op`** | `18.8–22.4 ns/op` | `370.6–470.9 ns/op` | `563.3–682.3 ns/op` |
-| **W2** `16M float` 向量内积 | **`1.38–1.58 ms` (`97.4 GB/s`)** | `1.55–1.96 ms` | `2.16–3.33 ms` | `1.64–2.69 ms` |
-| **W3** `4096` 重尾不均任务 | **`5.43–5.61 ms`** | `5.42–6.06 ms` | `5.67–6.88 ms` | `5.32–6.14 ms` |
-| **W4** `512` 连接 `200k` Ping-Pong | **`303k–491.6k ops/s` (`731 µs` P50)** | `79.2k–90.6k ops/s` (`4,128 µs`) | `269k–316k ops/s` (`1,845 µs`) | N/A |
-| **W5** `256` 流 I/O+CPU + `8` 探针 | **`275k–295.9k req/s`** | `77.2k–98.5k req/s` (`15.8 ms` P99) | `251k–274k req/s` | N/A |
-| **W7** `50k` 并发挂起定时器内存 | **`137.0 B/task`** | `231.7 B/task` | `~2,778.9 B/task` | N/A |
-| **W8** `1M` 倾斜聚合 + Top-32 | **`582M–762M rows/s`** | `452M–608M rows/s` | `435M–572M rows/s` | `543M–698M rows/s` |
-| **W9** 分片流式批量 RPC + 心跳 | **`186k–211.3k req/s`** | `57.0k–61.1k req/s` | `185k–198.1k req/s` | N/A |
+### 并行计算与数据归约（`unipar` vs C++20 `std-coro` vs `Rayon` vs `OpenMP` vs `Go`）
+
+| 负载场景 | `unipar` v4.0 | C++20 `std-coro` | Rust `Rayon` 1.12 | GCC-16 `OpenMP` (guided) | `Go` 1.27.1 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **W1** `512 float` 平方归约 (`ns/op` ↓) | **`17.61` (`37.41` P95)** | `24,801.81` | `288.62` | `577.55` (`567.06` static) | `487.34` |
+| **W2** `16M float` 向量内积 (`ms` ↓ / `GB/s` ↑) | **`1.58 ms` (`84.9 / 99.8 GB/s`)** | `1.53 ms` (`87.5 GB/s`) | `1.74 ms` (`77.2 GB/s`) | `1.72 ms` (`77.9 GB/s`) | `2.65 ms` (`50.7 GB/s`) |
+| **W3** `4096` 重尾不均任务 (`ms` ↓) | **`6.09` (`7.43` P95)** | `6.28` (`7.72` P95) | `7.44` (`10.73` P95) | `6.33` (`7.55` P95) | `5.86` (`8.92` P95) |
+| **W8** `1M` 倾斜聚合 + Top-32 (`M rows/s` ↑) | **`510.0M` (`587.6M` P95)** | `478.3M` (`549.5M` P95) | `431.5M` (`539.2M` P95) | `478.6M` (`497.2M` P95) | `420.3M` (`467.6M` P95) |
+
+### 协程调度、异步流式 I/O 与混合负载（`unipar` vs C++20 `std-coro` vs `Tokio` vs `Tokio+Rayon` vs `Go`）
+
+| 负载场景 | `unipar` v4.0 (`kqueue`) | C++20 `std-coro` (`kqueue`) | Rust `Tokio` 1.54 | `Tokio + Rayon` 双池 | `Go` 1.27.1 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **W0** `50k` 三层协程派发与重调度 (`ns/task` ↓) | **`178.77` (`5.59M/s`)** | `717.37` (`1.39M/s`) | `430.96` (`2.32M/s`) | N/A | `600.25` (`1.67M/s`) |
+| **W4** `512` 连接 `200k` Ping-Pong (`ops/s` ↑ / P50 ↓) | **`392.5k` (`465.8k` P95) / `591.8 µs`** | `173.7k` / `1,796.7 µs` | `353.7k` (`389.2k` P95) / `1,319.3 µs` | N/A | `303.4k` / `1,672.5 µs` |
+| **W5** `256` 流 I/O+40µs CPU + `8` 探针 (`req/s` ↑ / P99 ↓) | **`86.2k` (`105.6k` P95) / `4,104 µs`** | `87.5k` / `17,008 µs` | `107.5k` / `6,276 µs` | `80.3k` / `245 µs` | `102.8k` / `13,929 µs` |
+| **W7** `50k` 并发 1h 协程定时器内存 (`B/task` ↓) | **`138.61 B`** | `150.73 B` | `258.87 B` | N/A | `2,785.28 B` |
+| **W9** `64` 流分片 TCP RPC + 心跳 (`req/s` ↑ / P99 ↓) | **`128.8k` (`136.6k` P95) / `15.38 ms`** | `133.8k` / `23.55 ms` | `135.8k` / `22.56 ms` | `129.3k` / `15.13 ms` | `134.0k` / `21.77 ms` |
 
 ## 构建与测试
 

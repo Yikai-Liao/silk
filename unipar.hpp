@@ -893,27 +893,12 @@ struct lane_completion : flow_terminal, completion_group {
     }
 };
 
-struct lane_group_seed : task_node {
-    std::coroutine_handle<>* handles = nullptr;
-    std::size_t len = 0;
-
-    static void run_group(task_node* raw) noexcept {
-        auto& self = *static_cast<lane_group_seed*>(raw);
-        const unsigned w = executor::current_worker().value_or(0u);
-        for (std::size_t k = 0; k < self.len; ++k) {
-            executor::post_on(w, self.handles[k]);
-        }
-    }
-};
-
 template<class Fn>
 struct start_lanes {
     Fn& fn;
     std::size_t count;
     lane_completion& completion;
     std::size_t affinity_group;
-    std::unique_ptr<std::coroutine_handle<>[]>& group_handles;
-    std::unique_ptr<lane_group_seed[]>& group_seeds;
 
     bool await_ready() const noexcept { return count == 0; }
 
@@ -925,38 +910,14 @@ struct start_lanes {
         for (std::size_t i = 0; i < count; ++i) {
             const bool ok = admission.send([&] {
                 flow<> task = fn(i);
-                if (affinity_group >= 2 && group_handles) {
-                    group_handles[i] = flow_start::prepare(task, completion, deadline_ns);
-                } else if (affinity_group == 1) {
-                    const auto worker = static_cast<unsigned>(i % workers);
+                if (affinity_group >= 1) {
+                    const auto worker = static_cast<unsigned>((i / affinity_group) % workers);
                     flow_start::submit(task, completion, deadline_ns, worker);
                 } else {
                     flow_start::submit(task, completion, deadline_ns, std::nullopt);
                 }
             });
-            if (!ok) {
-                if (group_handles) {
-                    for (std::size_t j = 0; j < i; ++j) {
-                        if (group_handles[j]) group_handles[j].destroy();
-                    }
-                    group_handles.reset();
-                    group_seeds.reset();
-                }
-                return admission.finish();
-            }
-        }
-        if (affinity_group >= 2 && group_handles) {
-            const std::size_t ngroups = (count + affinity_group - 1) / affinity_group;
-            for (std::size_t g = 0; g < ngroups; ++g) {
-                const std::size_t base = g * affinity_group;
-                const std::size_t len = std::min(affinity_group, count - base);
-                auto& seed = group_seeds[g];
-                seed.invoke = &lane_group_seed::run_group;
-                seed.next = nullptr;
-                seed.handles = group_handles.get() + base;
-                seed.len = len;
-                executor::post_task(seed, true);
-            }
+            if (!ok) return admission.finish();
         }
         return admission.finish();
     }
@@ -967,13 +928,7 @@ struct start_lanes {
 template<class Fn>
 flow<> lanes(Fn& fn, std::size_t count, std::size_t affinity_group = 0) {
     lane_completion completion(count);
-    std::unique_ptr<std::coroutine_handle<>[]> group_handles;
-    std::unique_ptr<lane_group_seed[]> group_seeds;
-    if (affinity_group >= 2 && count > 0 && executor::worker_count() > 1) {
-        group_handles = std::make_unique<std::coroutine_handle<>[]>(count);
-        group_seeds = std::make_unique<lane_group_seed[]>((count + affinity_group - 1) / affinity_group);
-    }
-    co_await start_lanes<Fn>{fn, count, completion, affinity_group, group_handles, group_seeds};
+    co_await start_lanes<Fn>{fn, count, completion, affinity_group};
     if (auto failure = completion.failure()) co_await failure_await{*failure};
 }
 
@@ -4912,6 +4867,7 @@ public:
         unsigned aff_head = 0;
         unsigned aff_tail = 0;
         unsigned deque_cadence = 0;
+        unsigned compute_cadence = 0;
 
         [[nodiscard]] unsigned aff_size() const noexcept { return aff_tail - aff_head; }
         [[nodiscard]] bool has_aff() const noexcept { return aff_head != aff_tail; }
@@ -4992,7 +4948,7 @@ private:
         }
         ctx.lifo_streak = 0;
 
-        if (((++ctx.deque_cadence & 3u) == 0u) && ctx.local_deque && !ctx.local_deque->empty()) {
+        if (((++ctx.deque_cadence & 7u) == 0u) && ctx.local_deque && !ctx.local_deque->empty()) {
             if (const auto item = ctx.local_deque->pop()) return item;
         }
         if (const auto item = ctx.pop_aff()) return item;
@@ -5092,7 +5048,7 @@ private:
                 execute_item(item);
                 ++gen_ticks;
 
-                if ((gen_ticks & 15u) == 0u) {
+                if ((gen_ticks & 7u) == 0u) {
                     const auto dl = my_shard.poller->next_timer_deadline_ns();
                     const bool has_kern = my_shard.poller->has_kernel_work();
                     if (dl != no_deadline_ns || has_kern) {
@@ -5183,7 +5139,7 @@ private:
     void wake_shard_if_parked(unsigned target) noexcept {
         if (target < 64u) {
             const std::uint64_t bit = std::uint64_t{1} << target;
-            if ((idle_mask_.load(std::memory_order_seq_cst) & bit) != 0) {
+            if ((idle_mask_.load(std::memory_order_relaxed) & bit) != 0) {
                 if (idle_mask_.fetch_and(~bit, std::memory_order_acq_rel) & bit) {
                     shards_[target]->poller->wake();
                     return;
@@ -5267,12 +5223,16 @@ public:
         auto& s = *shards_[tls_->shard_index];
         const auto dl = s.poller->next_timer_deadline_ns();
         if (dl != no_deadline_ns && now_ns() >= dl) {
-            (void)s.poller->sweep_timers(tls_->shard_index);
+            if (s.poller->sweep_timers(tls_->shard_index) > 0) {
+                return false;
+            }
         }
-        if (!s.deque.empty() &&
-            (idle_mask_.load(std::memory_order_relaxed) != 0 ||
-             extra_idle_.load(std::memory_order_relaxed) != 0)) {
-            wake_one_idle();
+        if (idle_mask_.load(std::memory_order_relaxed) != 0 ||
+            extra_idle_.load(std::memory_order_relaxed) != 0) {
+            return false;
+        }
+        if (tls_->has_aff() || !s.mailbox.empty()) {
+            return false;
         }
         return true;
     }
@@ -5291,6 +5251,10 @@ public:
     }
 
     void wake_one_idle() noexcept {
+        if (idle_mask_.load(std::memory_order_relaxed) == 0 &&
+            extra_idle_.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
         std::uint64_t mask = idle_mask_.load(std::memory_order_seq_cst);
         while (mask != 0) {
             const unsigned idx = static_cast<unsigned>(std::countr_zero(mask));
@@ -5807,6 +5771,7 @@ extern char** environ;
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>

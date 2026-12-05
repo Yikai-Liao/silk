@@ -1,11 +1,28 @@
 #include <unipar/unipar.hpp>
 
 #include "support.hpp"
+#include "std_coro.hpp"
 
+#if __has_include(<boost/asio.hpp>)
+#define UNIPAR_BENCH_HAS_ASIO 1
 #include <boost/asio.hpp>
+namespace asio = boost::asio;
+#endif
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
+#if __has_include(<oneapi/tbb/parallel_for.h>)
+#define UNIPAR_BENCH_HAS_TBB 1
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/parallel_for.h>
+#endif
+
+#if __has_include(<taskflow/algorithm/for_each.hpp>)
+#define UNIPAR_BENCH_HAS_TASKFLOW 1
 #include <taskflow/algorithm/for_each.hpp>
+#endif
 
 #include <array>
 #include <atomic>
@@ -20,29 +37,40 @@
 #include <thread>
 
 using namespace std::chrono_literals;
-namespace asio = boost::asio;
 
 namespace {
 
 template<class Job>
-void parallel_for(engine which, tf::Executor* taskflow, std::size_t count, const Job& job) {
+void parallel_for(engine which, tf::Executor* taskflow, std_coro::runtime* coro_rt,
+                  std::size_t count, const Job& job) {
+    (void)taskflow;
     if (which == engine::unipar) {
         unipar::par(std::views::iota(std::size_t{0}, count)).for_each(job);
+    } else if (which == engine::std_coro) {
+        check(coro_rt != nullptr);
+        std_coro::parallel_for(*coro_rt, count, 4, job);
+#if defined(UNIPAR_BENCH_HAS_TBB)
     } else if (which == engine::tbb) {
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, 4), [&](const auto& range) {
             for (auto i = range.begin(); i < range.end(); ++i) job(i);
         });
+#endif
+#if defined(UNIPAR_BENCH_HAS_TASKFLOW)
     } else if (which == engine::taskflow) {
         tf::Taskflow graph;
         graph.for_each_index(std::size_t{0}, count, std::size_t{1}, job, tf::DynamicPartitioner(4));
         taskflow->run(graph).get();
+#endif
+#if defined(_OPENMP)
     } else if (which == engine::omp_guided) {
         #pragma omp parallel for schedule(guided, 4)
         for (std::size_t i = 0; i < count; ++i) job(i);
-    } else {
-        check(which == engine::omp_static);
+    } else if (which == engine::omp_static) {
         #pragma omp parallel for schedule(static)
         for (std::size_t i = 0; i < count; ++i) job(i);
+#endif
+    } else {
+        std::abort();
     }
 }
 
@@ -66,11 +94,10 @@ struct aggregate {
 void aggregate_event(aggregate& bucket, event row) noexcept {
     if ((row.delta & 7u) == 0) return;
     ++bucket.count;
-    // Some records require an extra normalization step.
     bucket.sum += (row.delta % 31u == 0) ? hashes(row.delta, 80) & 0xffffu : row.delta;
 }
 
-measurement group_top(engine which, tf::Executor* taskflow) {
+measurement group_top(engine which, tf::Executor* taskflow, std_coro::runtime* coro_rt) {
     constexpr std::size_t records = 1u << 20;
     constexpr std::size_t buckets = 2048;
     constexpr std::size_t shards = 128;
@@ -88,7 +115,7 @@ measurement group_top(engine which, tf::Executor* taskflow) {
     }
     std::vector<double> shard_latency(shards);
     const auto start = clock_type::now();
-    parallel_for(which, taskflow, shards, [&](std::size_t i) {
+    parallel_for(which, taskflow, coro_rt, shards, [&](std::size_t i) {
         const auto began = clock_type::now();
         auto partition = std::span(partials).subspan(i * buckets, buckets);
         for (auto row : std::span(rows).subspan(i * (records / shards), records / shards)) {
@@ -97,10 +124,10 @@ measurement group_top(engine which, tf::Executor* taskflow) {
         shard_latency[i] = nanoseconds(began) / 1000;
     });
     constexpr std::size_t tile = 16;
-    parallel_for(which, taskflow, buckets / tile, [&](std::size_t block) {
+    parallel_for(which, taskflow, coro_rt, buckets / tile, [&](std::size_t block) {
         for (std::size_t shard = 0; shard < shards; ++shard) {
-            const auto start = block * tile;
-            for (std::size_t i = start; i < start + tile; ++i) {
+            const auto first = block * tile;
+            for (std::size_t i = first; i < first + tile; ++i) {
                 output[i].add(partials[shard * buckets + i]);
             }
         }
@@ -109,7 +136,7 @@ measurement group_top(engine which, tf::Executor* taskflow) {
         return values[a].count != values[b].count ? values[a].count > values[b].count : a < b;
     };
     std::partial_sort(order.begin(), order.begin() + top, order.end(),
-                     [&](auto a, auto b) { return higher(output, a, b); });
+                      [&](auto a, auto b) { return higher(output, a, b); });
     const auto elapsed = nanoseconds(start);
 
     check(output == expected);
@@ -142,25 +169,25 @@ struct fd_owner {
 };
 
 void fill_tcp_pairs(std::span<std::array<fd_owner, 2>> sockets) {
-    fd_owner listener{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    fd_owner listener{::socket(AF_INET, SOCK_STREAM, 0)};
     check(listener.value >= 0);
+    check(::fcntl(listener.value, F_SETFD, FD_CLOEXEC) == 0);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     check(::bind(listener.value, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-    check(::listen(listener.value, 1) == 0);
+    check(::listen(listener.value, 128) == 0);
     socklen_t length = sizeof(address);
     check(::getsockname(listener.value, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     for (auto& pair : sockets) {
-        pair[0].value = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        pair[0].value = ::socket(AF_INET, SOCK_STREAM, 0);
         check(pair[0].value >= 0);
         check(::connect(pair[0].value, reinterpret_cast<sockaddr*>(&address), length) == 0);
-        pair[1].value = ::accept4(listener.value, nullptr, nullptr, SOCK_CLOEXEC);
+        pair[1].value = ::accept(listener.value, nullptr, nullptr);
         for (auto& endpoint : pair) {
             int one = 1;
-            check(endpoint.value >= 0);
+            configure_nonblocking_socket(endpoint.value);
             check(::setsockopt(endpoint.value, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
-            check(::fcntl(endpoint.value, F_SETFL, O_NONBLOCK) == 0);
         }
     }
 }
@@ -217,7 +244,8 @@ struct rpc_work {
     }
 
     void finished() {
-        if (completed.fetch_add(1, std::memory_order_relaxed) + 1 == rpc_streams + rpc_broken) elapsed = nanoseconds(started);
+        if (completed.fetch_add(1, std::memory_order_relaxed) + 1 == rpc_streams + rpc_broken)
+            elapsed = nanoseconds(started);
     }
 };
 
@@ -239,6 +267,26 @@ struct unipar_stream {
     auto compute(Fn fn) const { return unipar::co::compute(std::move(fn)); }
 };
 
+struct std_coro_stream {
+    template<class T> using task = std_coro::task<T>;
+    int fd;
+
+    task<bool> read(std::span<std::byte> bytes) const {
+        co_return co_await std_coro::read_exact(fd, bytes);
+    }
+
+    task<bool> write(std::span<const std::byte> bytes) const {
+        co_return co_await std_coro::write_all(fd, bytes);
+    }
+
+    auto timer(clock_type::time_point when) const { return std_coro::sleep_until(when); }
+    void shutdown_write() const { check(::shutdown(fd, SHUT_WR) == 0); }
+
+    template<class Fn>
+    auto compute(Fn fn) const { return std_coro::compute(std::move(fn)); }
+};
+
+#if defined(UNIPAR_BENCH_HAS_ASIO)
 struct asio_stream {
     template<class T> using task = asio::awaitable<T>;
     asio::posix::stream_descriptor fd;
@@ -246,7 +294,7 @@ struct asio_stream {
     task<bool> read(std::span<std::byte> bytes) {
         boost::system::error_code error;
         (void)co_await asio::async_read(fd, asio::buffer(bytes.data(), bytes.size()),
-                                      asio::redirect_error(asio::use_awaitable, error));
+                                        asio::redirect_error(asio::use_awaitable, error));
         check(!error || error == asio::error::eof);
         co_return !error;
     }
@@ -265,6 +313,7 @@ struct asio_stream {
     template<class Fn>
     task<std::invoke_result_t<Fn&>> compute(Fn fn) { co_return std::invoke(fn); }
 };
+#endif
 
 template<class Stream>
 auto rpc_send(Stream& stream, std::uint32_t id, std::span<std::byte> storage, bool truncated)
@@ -352,7 +401,8 @@ auto rpc_client(Stream stream, rpc_work* work, std::size_t link) -> typename Str
     work->finished();
 }
 
-measurement fragmented_rpc(engine which, unsigned threads) {
+measurement fragmented_rpc(engine which, unsigned threads, std_coro::runtime* coro_rt) {
+    (void)threads;
     rpc_work work;
     if (which == engine::unipar) {
         (void)unipar::io::backend();
@@ -364,8 +414,17 @@ measurement fragmented_rpc(engine which, unsigned threads) {
         };
         work.started = clock_type::now();
         check(unipar::run(unipar::detail::lanes(endpoint, rpc_links * 2, 2)).has_value());
-    } else {
-        check(which == engine::asio);
+    } else if (which == engine::std_coro) {
+        check(coro_rt != nullptr);
+        work.started = clock_type::now();
+        coro_rt->block_on_lanes(rpc_links * 2, [&](std::size_t index) {
+            const auto link = index / 2;
+            const auto side = index % 2;
+            std_coro_stream stream{work.sockets[link][side].value};
+            return side ? rpc_server(stream, &work, link) : rpc_client(stream, &work, link);
+        });
+#if defined(UNIPAR_BENCH_HAS_ASIO)
+    } else if (which == engine::asio) {
         asio::io_context context(threads);
         auto keep_open = asio::make_work_guard(context);
         std::vector<std::jthread> workers;
@@ -379,8 +438,12 @@ measurement fragmented_rpc(engine which, unsigned threads) {
             asio::co_spawn(context, rpc_server(std::move(server), &work, link), completed);
         }
         keep_open.reset();
+#endif
+    } else {
+        std::abort();
     }
-    check(work.completed.load() == rpc_streams + rpc_broken && work.rejected.load() == rpc_broken && work.elapsed > 0);
+    check(work.completed.load() == rpc_streams + rpc_broken &&
+          work.rejected.load() == rpc_broken && work.elapsed > 0);
     std::vector<double> timings;
     const auto active_ticks = std::min(heartbeat_turns,
         static_cast<std::size_t>(std::ceil(work.elapsed / 1e6)));
@@ -411,6 +474,20 @@ std::uint64_t file_digest(std::span<const std::byte> bytes) noexcept {
 std::uint64_t digest_shared(unipar::shm_span<const std::byte> shard) { return file_digest(shard.local()); }
 UNIPAR_ISOLATED_KERNEL(digest_shared);
 
+int create_temp_fd() {
+#if defined(__linux__)
+    return ::memfd_create("unipar-fixture", MFD_CLOEXEC);
+#else
+    char tmpl[] = "/tmp/unipar-fixture-XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    if (fd >= 0) {
+        (void)::unlink(tmpl);
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return fd;
+#endif
+}
+
 struct ingest_work {
     std::array<fd_owner, ingest_files> files;
     std::array<std::size_t, ingest_files + 1> offsets{};
@@ -426,7 +503,7 @@ struct ingest_work {
             bytes.front() = std::byte{1};
             expected[i] = file_digest(bytes);
             if (crash_file(i)) bytes.front() = std::byte{0xff};
-            files[i].value = ::memfd_create("unipar-fixture", MFD_CLOEXEC);
+            files[i].value = create_temp_fd();
             check(files[i].value >= 0 && write_all_fd(files[i].value, bytes));
             check(::lseek(files[i].value, 0, SEEK_SET) == 0);
         }
@@ -494,8 +571,6 @@ void digest_wave(engine which, unsigned threads, ingest_wave wave,
     }
 }
 
-// The producer may advance by two waves. Publication follows the read, and
-// the consumer returns credit only after it has observed every process result.
 class ingest_window {
 public:
     explicit ingest_window(std::size_t capacity) : capacity_(capacity) {}
@@ -539,7 +614,6 @@ public:
         changed_.notify_all();
     }
 
-    // Inspect only after the producer has joined.
     void rethrow_failure() const { if (failure_) std::rethrow_exception(failure_); }
     std::size_t stalls() const noexcept { return stalls_; }
     std::size_t peak() const noexcept { return peak_; }
@@ -608,10 +682,11 @@ measurement isolated_ingest(engine which, unsigned threads) {
 
 } // namespace
 
-measurement run_scenario(int workload, engine which, unsigned threads, tf::Executor* taskflow) {
+measurement run_scenario(int workload, engine which, unsigned threads,
+                         tf::Executor* taskflow, std_coro::runtime* coro_rt) {
     switch (workload) {
-        case 8: return group_top(which, taskflow);
-        case 9: return fragmented_rpc(which, threads);
+        case 8: return group_top(which, taskflow, coro_rt);
+        case 9: return fragmented_rpc(which, threads, coro_rt);
         case 10: return isolated_ingest(which, threads);
         default: std::abort();
     }

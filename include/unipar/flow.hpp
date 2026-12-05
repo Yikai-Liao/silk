@@ -441,27 +441,12 @@ struct lane_completion : flow_terminal, completion_group {
     }
 };
 
-struct lane_group_seed : task_node {
-    std::coroutine_handle<>* handles = nullptr;
-    std::size_t len = 0;
-
-    static void run_group(task_node* raw) noexcept {
-        auto& self = *static_cast<lane_group_seed*>(raw);
-        const unsigned w = executor::current_worker().value_or(0u);
-        for (std::size_t k = 0; k < self.len; ++k) {
-            executor::post_on(w, self.handles[k]);
-        }
-    }
-};
-
 template<class Fn>
 struct start_lanes {
     Fn& fn;
     std::size_t count;
     lane_completion& completion;
     std::size_t affinity_group;
-    std::unique_ptr<std::coroutine_handle<>[]>& group_handles;
-    std::unique_ptr<lane_group_seed[]>& group_seeds;
 
     bool await_ready() const noexcept { return count == 0; }
 
@@ -473,38 +458,14 @@ struct start_lanes {
         for (std::size_t i = 0; i < count; ++i) {
             const bool ok = admission.send([&] {
                 flow<> task = fn(i);
-                if (affinity_group >= 2 && group_handles) {
-                    group_handles[i] = flow_start::prepare(task, completion, deadline_ns);
-                } else if (affinity_group == 1) {
-                    const auto worker = static_cast<unsigned>(i % workers);
+                if (affinity_group >= 1) {
+                    const auto worker = static_cast<unsigned>((i / affinity_group) % workers);
                     flow_start::submit(task, completion, deadline_ns, worker);
                 } else {
                     flow_start::submit(task, completion, deadline_ns, std::nullopt);
                 }
             });
-            if (!ok) {
-                if (group_handles) {
-                    for (std::size_t j = 0; j < i; ++j) {
-                        if (group_handles[j]) group_handles[j].destroy();
-                    }
-                    group_handles.reset();
-                    group_seeds.reset();
-                }
-                return admission.finish();
-            }
-        }
-        if (affinity_group >= 2 && group_handles) {
-            const std::size_t ngroups = (count + affinity_group - 1) / affinity_group;
-            for (std::size_t g = 0; g < ngroups; ++g) {
-                const std::size_t base = g * affinity_group;
-                const std::size_t len = std::min(affinity_group, count - base);
-                auto& seed = group_seeds[g];
-                seed.invoke = &lane_group_seed::run_group;
-                seed.next = nullptr;
-                seed.handles = group_handles.get() + base;
-                seed.len = len;
-                executor::post_task(seed, true);
-            }
+            if (!ok) return admission.finish();
         }
         return admission.finish();
     }
@@ -515,13 +476,7 @@ struct start_lanes {
 template<class Fn>
 flow<> lanes(Fn& fn, std::size_t count, std::size_t affinity_group = 0) {
     lane_completion completion(count);
-    std::unique_ptr<std::coroutine_handle<>[]> group_handles;
-    std::unique_ptr<lane_group_seed[]> group_seeds;
-    if (affinity_group >= 2 && count > 0 && executor::worker_count() > 1) {
-        group_handles = std::make_unique<std::coroutine_handle<>[]>(count);
-        group_seeds = std::make_unique<lane_group_seed[]>((count + affinity_group - 1) / affinity_group);
-    }
-    co_await start_lanes<Fn>{fn, count, completion, affinity_group, group_handles, group_seeds};
+    co_await start_lanes<Fn>{fn, count, completion, affinity_group};
     if (auto failure = completion.failure()) co_await failure_await{*failure};
 }
 
