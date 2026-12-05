@@ -1,4 +1,4 @@
-#include <silk/silk.hpp>
+#include <unipar/unipar.hpp>
 
 #include "support.hpp"
 
@@ -39,8 +39,8 @@ template<class T, class Map, class Bulk>
 T cpu_reduce(engine which, tf::Executor* taskflow, std::size_t n,
              std::size_t grain, const Map& map, const Bulk& bulk) {
     switch (which) {
-        case engine::silk:
-            return silk::par(std::views::iota(std::size_t{0}, n)).map(map).sum();
+        case engine::unipar:
+            return unipar::par(std::views::iota(std::size_t{0}, n)).map(map).sum();
         case engine::tbb:
             return tbb::parallel_reduce(tbb::blocked_range<std::size_t>(0, n, grain), T{},
                 [&](const auto& range, T sum) { return sum + bulk(range.begin(), range.end()); },
@@ -90,7 +90,7 @@ static measurement cpu_work(int workload, engine which, tf::Executor* taskflow) 
         double total = 0;
         for (unsigned i = 0; i < w1_repeats; ++i) {
             escape(x[0]);
-            auto value = which == engine::silk ? silk::par(x).map(silk::square).sum()
+            auto value = which == engine::unipar ? unipar::par(x).map(unipar::square).sum()
                                                : cpu_reduce<float>(which, taskflow, x.size(), x.size(), each, bulk);
             total += value;
         }
@@ -113,7 +113,7 @@ static measurement cpu_work(int workload, engine which, tf::Executor* taskflow) 
             return total;
         };
         const auto start = clock_type::now();
-        const auto sum = which == engine::silk ? silk::dot<float>(x, y) :
+        const auto sum = which == engine::unipar ? unipar::dot<float>(x, y) :
                          cpu_reduce<float>(which, taskflow, n, 65536, each, bulk);
         const auto elapsed = nanoseconds(start);
         check(std::abs(static_cast<double>(sum) - 3145727.8125) <= 2.0);
@@ -228,31 +228,31 @@ struct io_work {
     }
 };
 
-static silk::flow<> silk_endpoint(io_work* work, std::size_t task) {
+static unipar::flow<> unipar_endpoint(io_work* work, std::size_t task) {
     auto& link = work->connections[task / 2];
     const bool server = task % 2 != 0;
     const auto fd = link.fd[server];
-    const silk::io::socket_ref socket{fd};
+    const unipar::io::socket_ref socket{fd};
     std::array<std::byte, 128> buffer{};
     const auto req = std::span(buffer).first(work->request_bytes(link));
     const auto reply = std::span(buffer).first(64);
     for (std::size_t i = 0; i < link.turns; ++i) {
         if (server) {
             if (!work->needs_compute(link)) {
-                check((co_await silk::co::read_then_write(socket, req, reply)).has_value());
+                check((co_await unipar::co::read_then_write(socket, req, reply)).has_value());
             } else {
-                (void)co_await silk::io::read_exact(socket, req);
+                (void)co_await unipar::io::read_exact(socket, req);
                 const auto seed = buffer.front();
-                buffer.front() = co_await silk::co::compute(
+                buffer.front() = co_await unipar::co::compute(
                     [work, seed] { return work->response_marker(seed); });
-                (void)co_await silk::io::write_all(socket, reply);
+                (void)co_await unipar::io::write_all(socket, reply);
             }
         } else {
-            if (link.probe) co_await silk::co::sleep_for(1ms);
+            if (link.probe) co_await unipar::co::sleep_for(1ms);
             buffer[0] = static_cast<std::byte>(i);
             const auto measured = work->measure(link);
             const auto started = clock_type::now();
-            check((co_await silk::co::write_then_read(socket, req, reply)).has_value());
+            check((co_await unipar::co::write_then_read(socket, req, reply)).has_value());
             work->recorded(link, i, buffer[0], started, measured);
         }
     }
@@ -397,11 +397,11 @@ public:
 
 static measurement networking(int workload, engine which, unsigned threads, unsigned hash_count) {
     io_work work(workload, hash_count);
-    if (which == engine::silk) {
-        auto endpoint = [&](std::size_t i) { return silk_endpoint(&work, i); };
-        (void)silk::io::backend();
+    if (which == engine::unipar) {
+        auto endpoint = [&](std::size_t i) { return unipar_endpoint(&work, i); };
+        (void)unipar::io::backend();
         work.start = clock_type::now();
-        check(silk::run(silk::detail::lanes(endpoint, work.count * 2, 2)).has_value());
+        check(unipar::run(unipar::detail::lanes(endpoint, work.count * 2, 2)).has_value());
     } else if (which == engine::asio) {
         asio::io_context context(threads);
         auto keep_open = asio::make_work_guard(context);
@@ -442,29 +442,29 @@ static float shard_sum(std::span<const float> input) {
     return sum;
 }
 
-static float shard_kernel(silk::shm_span<const float> input) { return shard_sum(input.local()); }
-SILK_ISOLATED_KERNEL(shard_kernel);
+static float shard_kernel(unipar::shm_span<const float> input) { return shard_sum(input.local()); }
+UNIPAR_ISOLATED_KERNEL(shard_kernel);
 
 static measurement isolated(engine which, unsigned threads) {
     constexpr auto n = 256u;
     constexpr auto width = 65536u;
-    auto buffer = silk::shm_buffer<float>::create(n * width).value();
+    auto buffer = unipar::shm_buffer<float>::create(n * width).value();
     std::fill(buffer.local().begin(), buffer.local().end(), 1.0f);
     buffer.local()[7 * width] = -1;
     buffer.local()[101 * width] = -1;
-    std::vector<silk::shm_span<const float>> shards;
+    std::vector<unipar::shm_span<const float>> shards;
     auto const_buffer = buffer.span().as_const();
     for (std::size_t i = 0; i < n; ++i) shards.push_back(const_buffer.subspan(i * width, width));
     const auto start = clock_type::now();
     unsigned survived = 0;
-    if (which == engine::silk) {
-        auto outcomes = silk::par(shards).isolated<&shard_kernel>().collect();
+    if (which == engine::unipar) {
+        auto outcomes = unipar::par(shards).isolated<&shard_kernel>().collect();
         for (std::size_t i = 0; i < n; ++i) {
             if (outcomes[i]) {
                 check(outcomes[i].value() == width && i != 7 && i != 101);
                 ++survived;
             } else {
-                check(outcomes[i].error().kind == silk::fault_kind::worker_crashed && (i == 7 || i == 101));
+                check(outcomes[i].error().kind == unipar::fault_kind::worker_crashed && (i == 7 || i == 101));
             }
         }
     } else {
@@ -542,14 +542,14 @@ static std::int64_t rss() {
                   << ",0," << count << ',' << count << ",0,0" << std::endl;
         std::_Exit(0);
     }
-    if (which == engine::silk) {
-        check(silk::run(silk::io::sleep_for(1ms)).has_value());
+    if (which == engine::unipar) {
+        check(unipar::run(unipar::io::sleep_for(1ms)).has_value());
         baseline = rss();
-        auto timer = [&](std::size_t) -> silk::flow<> {
+        auto timer = [&](std::size_t) -> unipar::flow<> {
             registered.count_down();
-            co_await silk::co::sleep_for(1h);
+            co_await unipar::co::sleep_for(1h);
         };
-        std::thread driver([&] { (void)silk::run(silk::detail::lanes(timer, count)); });
+        std::thread driver([&] { (void)unipar::run(unipar::detail::lanes(timer, count)); });
         driver.detach();
         registered.wait();
     } else {
@@ -592,7 +592,7 @@ static unsigned calibrate() {
 }
 
 int main(int argc, char** argv) {
-    if (const auto child = silk::worker_main(argc, argv)) return *child;
+    if (const auto child = unipar::worker_main(argc, argv)) return *child;
     if (argc == 2 && std::string_view(argv[1]) == "calibrate") {
         std::cout << calibrate() << '\n';
         return 0;
@@ -603,13 +603,13 @@ int main(int argc, char** argv) {
     const auto threads = static_cast<unsigned>(std::stoul(argv[3]));
     const auto runs = std::stoi(argv[4]);
     const auto hash_count = static_cast<unsigned>(std::stoul(argv[5]));
-    const auto which = name == "silk" ? engine::silk : name == "tbb" ? engine::tbb :
+    const auto which = (name == "unipar" || name == "silk") ? engine::unipar : name == "tbb" ? engine::tbb :
         name == "taskflow" ? engine::taskflow : name == "omp-static" ? engine::omp_static :
         name == "omp-guided" ? engine::omp_guided : name == "asio" ? engine::asio :
         name == "liburing" ? engine::liburing : engine::fork_pipe;
-    if (which == engine::silk) {
+    if (which == engine::unipar) {
         const auto grain = w == 3 ? 1u : w == 8 ? 2u : 4096u;
-        silk::configure({.num_threads = threads, .min_grain = grain});
+        unipar::configure({.num_threads = threads, .min_grain = grain});
     }
     if (w == 4 || w == 5 || w >= 9) {
         const struct rlimit limit{65536, 65536};

@@ -1,4 +1,4 @@
-#include <silk/silk.hpp>
+#include <unipar/unipar.hpp>
 
 #include "support.hpp"
 
@@ -26,8 +26,8 @@ namespace {
 
 template<class Job>
 void parallel_for(engine which, tf::Executor* taskflow, std::size_t count, const Job& job) {
-    if (which == engine::silk) {
-        silk::par(std::views::iota(std::size_t{0}, count)).for_each(job);
+    if (which == engine::unipar) {
+        unipar::par(std::views::iota(std::size_t{0}, count)).for_each(job);
     } else if (which == engine::tbb) {
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, 4), [&](const auto& range) {
             for (auto i = range.begin(); i < range.end(); ++i) job(i);
@@ -221,22 +221,22 @@ struct rpc_work {
     }
 };
 
-struct silk_stream {
-    template<class T> using task = silk::flow<T>;
+struct unipar_stream {
+    template<class T> using task = unipar::flow<T>;
     int fd;
 
     task<bool> read(std::span<std::byte> bytes) const {
-        auto count = co_await silk::attempt(silk::io::read_exact(fd, bytes));
-        check(count || count.error().kind == silk::fault_kind::end_of_stream);
+        auto count = co_await unipar::attempt(unipar::io::read_exact(fd, bytes));
+        check(count || count.error().kind == unipar::fault_kind::end_of_stream);
         co_return count.has_value();
     }
 
-    auto write(std::span<const std::byte> bytes) const { return silk::io::write_all(fd, bytes); }
-    auto timer(clock_type::time_point when) const { return silk::co::sleep_until(when); }
+    auto write(std::span<const std::byte> bytes) const { return unipar::io::write_all(fd, bytes); }
+    auto timer(clock_type::time_point when) const { return unipar::co::sleep_until(when); }
     void shutdown_write() const { check(::shutdown(fd, SHUT_WR) == 0); }
 
     template<class Fn>
-    auto compute(Fn fn) const { return silk::co::compute(std::move(fn)); }
+    auto compute(Fn fn) const { return unipar::co::compute(std::move(fn)); }
 };
 
 struct asio_stream {
@@ -354,16 +354,16 @@ auto rpc_client(Stream stream, rpc_work* work, std::size_t link) -> typename Str
 
 measurement fragmented_rpc(engine which, unsigned threads) {
     rpc_work work;
-    if (which == engine::silk) {
-        (void)silk::io::backend();
+    if (which == engine::unipar) {
+        (void)unipar::io::backend();
         auto endpoint = [&](std::size_t index) {
             const auto link = index / 2;
             const auto side = index % 2;
-            silk_stream stream{work.sockets[link][side].value};
+            unipar_stream stream{work.sockets[link][side].value};
             return side ? rpc_server(stream, &work, link) : rpc_client(stream, &work, link);
         };
         work.started = clock_type::now();
-        check(silk::run(silk::detail::lanes(endpoint, rpc_links * 2, 2)).has_value());
+        check(unipar::run(unipar::detail::lanes(endpoint, rpc_links * 2, 2)).has_value());
     } else {
         check(which == engine::asio);
         asio::io_context context(threads);
@@ -408,8 +408,8 @@ std::uint64_t file_digest(std::span<const std::byte> bytes) noexcept {
     return mix(sums[0]) ^ mix(sums[1] + 1) ^ mix(sums[2] + 2) ^ mix(sums[3] + 3);
 }
 
-std::uint64_t digest_shared(silk::shm_span<const std::byte> shard) { return file_digest(shard.local()); }
-SILK_ISOLATED_KERNEL(digest_shared);
+std::uint64_t digest_shared(unipar::shm_span<const std::byte> shard) { return file_digest(shard.local()); }
+UNIPAR_ISOLATED_KERNEL(digest_shared);
 
 struct ingest_work {
     std::array<fd_owner, ingest_files> files;
@@ -426,7 +426,7 @@ struct ingest_work {
             bytes.front() = std::byte{1};
             expected[i] = file_digest(bytes);
             if (crash_file(i)) bytes.front() = std::byte{0xff};
-            files[i].value = ::memfd_create("silk-fixture", MFD_CLOEXEC);
+            files[i].value = ::memfd_create("unipar-fixture", MFD_CLOEXEC);
             check(files[i].value >= 0 && write_all_fd(files[i].value, bytes));
             check(::lseek(files[i].value, 0, SEEK_SET) == 0);
         }
@@ -438,7 +438,7 @@ constexpr std::size_t ingest_waves = ingest_files / wave_files;
 
 struct ingest_wave {
     const ingest_work& work;
-    silk::shm_buffer<std::byte>& buffer;
+    unipar::shm_buffer<std::byte>& buffer;
     std::size_t first;
 
     std::size_t size(std::size_t i) const noexcept {
@@ -461,11 +461,11 @@ void blocking_workers(unsigned threads, const Job& job) {
 }
 
 void read_wave(engine which, unsigned threads, ingest_wave wave) {
-    if (which == engine::silk) {
-        auto fetch = [&](std::size_t i) -> silk::flow<> {
-            (void)co_await silk::io::read_exact(wave.work.files[wave.first + i].value, wave.target(i));
+    if (which == engine::unipar) {
+        auto fetch = [&](std::size_t i) -> unipar::flow<> {
+            (void)co_await unipar::io::read_exact(wave.work.files[wave.first + i].value, wave.target(i));
         };
-        check(silk::run(silk::detail::lanes(fetch, wave_files)).has_value());
+        check(unipar::run(unipar::detail::lanes(fetch, wave_files)).has_value());
     } else {
         check(which == engine::fork_pipe);
         blocking_workers(threads, [&](std::size_t i) {
@@ -476,14 +476,14 @@ void read_wave(engine which, unsigned threads, ingest_wave wave) {
 
 void digest_wave(engine which, unsigned threads, ingest_wave wave,
                  std::span<std::optional<std::uint64_t>, wave_files> outputs) {
-    if (which == engine::silk) {
-        std::array<silk::shm_span<const std::byte>, wave_files> spans;
+    if (which == engine::unipar) {
+        std::array<unipar::shm_span<const std::byte>, wave_files> spans;
         const auto contents = wave.buffer.span().as_const();
         for (std::size_t i = 0; i < spans.size(); ++i) spans[i] = contents.subspan(wave.offset(i), wave.size(i));
-        auto computed = silk::par(spans).isolated<&digest_shared>().collect();
+        auto computed = unipar::par(spans).isolated<&digest_shared>().collect();
         for (std::size_t i = 0; i < computed.size(); ++i) {
             if (computed[i]) outputs[i] = computed[i].value();
-            else check(computed[i].error().kind == silk::fault_kind::worker_crashed);
+            else check(computed[i].error().kind == unipar::fault_kind::worker_crashed);
         }
     } else {
         check(which == engine::fork_pipe);
@@ -557,7 +557,7 @@ private:
 
 measurement isolated_ingest(engine which, unsigned threads) {
     ingest_work work;
-    auto make_slot = [] { return silk::shm_buffer<std::byte>::create(wave_files * largest_file).value(); };
+    auto make_slot = [] { return unipar::shm_buffer<std::byte>::create(wave_files * largest_file).value(); };
     std::array buffers{make_slot(), make_slot()};
     auto select = [&](std::size_t wave) -> ingest_wave {
         return {work, buffers[wave % buffers.size()], wave * wave_files};
@@ -567,7 +567,7 @@ measurement isolated_ingest(engine which, unsigned threads) {
     std::vector<double> latency;
     latency.reserve(ingest_waves);
     ingest_window window(buffers.size());
-    if (which == engine::silk) (void)silk::io::backend();
+    if (which == engine::unipar) (void)unipar::io::backend();
     const auto start = clock_type::now();
     std::jthread producer([&] {
         try {

@@ -101,7 +101,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "silk-bench-rust"
+name = "unipar-bench-rust"
 version = "0.1.0"
 dependencies = [
  "libc",

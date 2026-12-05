@@ -5,10 +5,15 @@
 #include <utility>
 #include <variant>
 
-namespace silk {
+namespace unipar {
 
 enum class fault_kind : std::uint8_t {
-    io_error, end_of_stream, timed_out, worker_crashed, resource_exhausted, exception
+    io_error,
+    end_of_stream,
+    timed_out,
+    worker_crashed,
+    resource_exhausted,
+    exception
 };
 
 struct error {
@@ -29,9 +34,9 @@ public:
         : state_(std::in_place_index<0>) {}
 
     template<class U>
-        requires (!std::is_void_v<T> && !std::is_same_v<std::remove_cvref_t<U>, result>
-                  && !std::is_same_v<std::remove_cvref_t<U>, E>
-                  && std::is_constructible_v<T, U>)
+        requires (!std::is_void_v<T> && !std::is_same_v<std::remove_cvref_t<U>, result> &&
+                  !std::is_same_v<std::remove_cvref_t<U>, E> &&
+                  std::is_constructible_v<T, U>)
     constexpr result(U&& value) : state_(std::in_place_index<0>, std::forward<U>(value)) {}
 
     constexpr result(E failure) : state_(std::in_place_index<1>, std::move(failure)) {}
@@ -69,4 +74,4 @@ private:
         : state_(slot, std::forward<U>(value)...) {}
 };
 
-} // namespace silk
+} // namespace unipar

@@ -27,7 +27,7 @@ namespace tf { class Executor; }
 
 using clock_type = std::chrono::steady_clock;
 
-enum class engine { silk, tbb, taskflow, omp_static, omp_guided, asio, liburing, fork_pipe };
+enum class engine { unipar, tbb, taskflow, omp_static, omp_guided, asio, liburing, fork_pipe };
 
 struct measurement {
     double primary;

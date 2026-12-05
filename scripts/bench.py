@@ -16,21 +16,21 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 ROWS = {
-    1: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
-    2: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
-    3: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
-    4: ("silk", "tokio", "asio", "liburing", "go"),
-    5: ("silk", "tokio", "tokio-rayon", "asio", "liburing", "go"),
-    6: ("silk", "fork-pipe"),
-    7: ("silk", "tokio", "asio", "liburing", "go"),
-    8: ("silk", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
-    9: ("silk", "tokio", "tokio-rayon", "asio", "go"),
-    10: ("silk", "fork-pipe"),
+    1: ("unipar", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    2: ("unipar", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    3: ("unipar", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    4: ("unipar", "tokio", "asio", "liburing", "go"),
+    5: ("unipar", "tokio", "tokio-rayon", "asio", "liburing", "go"),
+    6: ("unipar", "fork-pipe"),
+    7: ("unipar", "tokio", "asio", "liburing", "go"),
+    8: ("unipar", "rayon", "tbb", "taskflow", "omp-static", "omp-guided", "go"),
+    9: ("unipar", "tokio", "tokio-rayon", "asio", "go"),
+    10: ("unipar", "fork-pipe"),
 }
 BINARIES = {
-    "rayon": "rust/release/silk-bench-rust",
-    "tokio": "rust/release/silk-bench-rust",
-    "tokio-rayon": "rust/release/silk-bench-rust",
+    "rayon": "rust/release/unipar-bench-rust",
+    "tokio": "rust/release/unipar-bench-rust",
+    "tokio-rayon": "rust/release/unipar-bench-rust",
     "go": "bench-go",
 }
 EXPECTED = {1: 4_488_100_000, 4: 200000, 5: 32768, 6: 254, 7: 50000, 9: 4096, 10: 126}
@@ -127,7 +127,7 @@ def run(args):
                         ["go", "version"], ["pkg-config", "--modversion", "tbb", "liburing", "libhwy"]):
             print(shlex.join(command), file=metadata)
             print(subprocess.check_output(command, text=True), file=metadata)
-        for name in ("bench-cpp", "bench-go", "rust/release/silk-bench-rust"):
+        for name in ("bench-cpp", "bench-go", "rust/release/unipar-bench-rust"):
             binary = args.build / name
             print(f"{hashlib.sha256(binary.read_bytes()).hexdigest()}  {name}", file=metadata)
         governor = Path(f"/sys/devices/system/cpu/cpu{affinity.split(',')[0]}/cpufreq/scaling_governor")

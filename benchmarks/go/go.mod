@@ -1,3 +1,3 @@
-module silk-bench-go
+module unipar-bench-go
 
 go 1.23

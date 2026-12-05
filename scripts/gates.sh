@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 umask 022
 ulimit -c 0
 mkdir -p build/gates
-common=(-std=c++20 -pthread -Iinclude tests/test_all.cpp)
+sources=(src/slab.cpp src/simd.cpp src/poller.cpp src/scheduler.cpp src/process.cpp)
+common=(-std=c++20 -pthread -Iinclude -Isrc tests/test_all.cpp "${sources[@]}")
 cross_headers=(-Ibuild/hwy-bookworm)
 [[ -d build/hwy-bookworm/hwy ]] || cross_headers=()
 for gate in "${@:-1}"; do
@@ -30,12 +31,12 @@ for gate in "${@:-1}"; do
             timeout -k 2s 30s ./build/gates/03-tsan 8
             ;;
         4)
-            aarch64-linux-gnu-g++-12 "${common[@]}" "${cross_headers[@]}" -O2 -static -DSILK_FORCE_EPOLL=1 -o build/gates/04-aarch64
-            SILK_WORKER_LAUNCHER=qemu-aarch64 timeout -k 2s 30s qemu-aarch64 ./build/gates/04-aarch64 1
+            aarch64-linux-gnu-g++-12 "${common[@]}" "${cross_headers[@]}" -O2 -static -o build/gates/04-aarch64
+            UNIPAR_WORKER_LAUNCHER=qemu-aarch64 timeout -k 2s 30s qemu-aarch64 ./build/gates/04-aarch64 1
             ;;
         5)
-            riscv64-linux-gnu-g++-12 "${common[@]}" "${cross_headers[@]}" -O2 -static -DSILK_FORCE_EPOLL=1 -o build/gates/05-riscv64
-            SILK_WORKER_LAUNCHER=qemu-riscv64 timeout -k 2s 30s qemu-riscv64 ./build/gates/05-riscv64 1
+            riscv64-linux-gnu-g++-12 "${common[@]}" "${cross_headers[@]}" -O2 -static -o build/gates/05-riscv64
+            UNIPAR_WORKER_LAUNCHER=qemu-riscv64 timeout -k 2s 30s qemu-riscv64 ./build/gates/05-riscv64 1
             ;;
         6)
             x86_64-w64-mingw32-g++-posix "${common[@]}" "${cross_headers[@]}" -O2 -Wall -Wextra -Werror -static \

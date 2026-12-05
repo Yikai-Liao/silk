@@ -1,17 +1,25 @@
 #pragma once
 
-#include "detail/simd.hpp"
 #include "process.hpp"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <exception>
 #include <functional>
 #include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <ranges>
+#include <span>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
-namespace silk {
+namespace unipar {
 
 // A single read's buffer owns its bytes, including when collected directly.
 class byte_buffer {
@@ -30,6 +38,23 @@ public:
 
 namespace detail {
 
+struct square_fn {
+    template<class T>
+    constexpr T operator()(T value) const noexcept { return value * value; }
+};
+
+template<class T>
+struct greater_than_fn {
+    T limit;
+
+    template<class U>
+    constexpr bool operator()(U value) const noexcept { return value > limit; }
+};
+
+template<class Fn> inline constexpr bool is_square_fn = std::is_same_v<Fn, square_fn>;
+template<class Fn, class T> inline constexpr bool is_gt_fn = false;
+template<class U, class T> inline constexpr bool is_gt_fn<greater_than_fn<U>, T> = std::is_same_v<U, T>;
+
 struct sync_stage { static constexpr bool is_suspending = false; };
 struct map_tag : sync_stage {};
 struct filter_tag : sync_stage {};
@@ -41,10 +66,12 @@ template<class Fn> struct async_map_stage {
 };
 template<class S> inline constexpr bool is_async_map = false;
 template<class Fn> inline constexpr bool is_async_map<async_map_stage<Fn>> = true;
+template<class S> inline constexpr bool is_filter_stage = std::derived_from<S, filter_tag>;
 
 template<class S, class T> inline constexpr bool vector_stage = false;
-template<class Fn, class T> inline constexpr bool vector_stage<map_stage<Fn>, T> = vector_map<Fn>;
-template<class Fn, class T> inline constexpr bool vector_stage<filter_stage<Fn>, T> = vector_filter<Fn, T>;
+template<class Fn, class T> inline constexpr bool vector_stage<map_stage<Fn>, T> = is_square_fn<Fn>;
+template<class Fn, class T> inline constexpr bool vector_stage<filter_stage<Fn>, T> = is_gt_fn<Fn, T>;
+
 struct read_stage {
     static constexpr bool is_suspending = true;
     std::size_t bytes;
@@ -64,7 +91,7 @@ template<class Fn, class Input>
 struct project<map_stage<Fn>, Input> { using type = std::invoke_result_t<const Fn&, Input>; };
 template<class Fn, class Input>
 struct project<async_map_stage<Fn>, Input> {
-    using type = typename std::invoke_result_t<const Fn&, Input>::value_type;
+    using type = typename std::remove_cvref_t<std::invoke_result_t<const Fn&, Input>>::value_type;
     static_assert(!std::is_void_v<type>, "an asynchronous map must produce an element");
 };
 template<class Input>
@@ -73,6 +100,7 @@ template<auto Fn, class Input>
 struct project<isolated_stage<Fn>, Input> {
     using type = result<typename kernel_layout<Fn>::output>;
 };
+
 template<class Input, class... Stage> struct projection { using type = Input; };
 template<class Input, class First, class... Rest>
 struct projection<Input, First, Rest...> : projection<
@@ -98,69 +126,35 @@ auto hold_item(T&& value) {
     return pipe_item<T>{std::forward<T>(value)};
 }
 
-struct lane_completion : flow_terminal, completion_group {
-    explicit lane_completion(std::size_t count) noexcept
-        : flow_terminal{&complete}, completion_group(count) {}
-
-    static std::coroutine_handle<> complete(flow_terminal& terminal, flow_state& state) noexcept {
-        auto& group = static_cast<lane_completion&>(terminal);
-        const auto error = state.failure;
-        auto root = std::coroutine_handle<flow_promise<void>>::from_promise(
-            static_cast<flow_promise<void>&>(state));
-        root.destroy();
-        if (error) group.record(*error);
-        return group.arrive();
-    }
-};
-
-template<class Fn>
-struct start_lanes {
-    Fn& fn;
-    std::size_t count;
-    lane_completion& completion;
-    std::size_t affinity_group;
-
-    bool await_ready() const noexcept { return count == 0; }
-
-    template<class Parent>
-    std::coroutine_handle<> await_suspend(std::coroutine_handle<Parent> parent) {
-        group_admission admission(completion, parent, count);
-        const auto deadline = parent.promise().deadline;
-        {
-            // Prepare the descriptors before any worker can claim them.
-            std::vector<flow<>> tasks;
-            tasks.reserve(count);
-            for (std::size_t i = 0; i < count; ++i) tasks.push_back(fn(i));
-            const auto workers = executor::get().size();
-            for (std::size_t i = 0; i < tasks.size(); ++i) {
-                const auto submit = [&] {
-                    if (affinity_group) {
-                        const auto worker = static_cast<unsigned>((i / affinity_group) % workers);
-                        flow_start::submit(tasks[i], completion, deadline, worker);
-                    } else {
-                        flow_start::submit(tasks[i], completion, deadline, std::nullopt);
-                    }
-                };
-                if (!admission.send(submit)) break;
-            }
-        }
-        return admission.finish();
-    }
-
-    void await_resume() const noexcept {}
-};
-
-template<class Fn>
-flow<> lanes(Fn& fn, std::size_t count, std::size_t affinity_group = 0) {
-    lane_completion completion(count);
-    co_await start_lanes<Fn>{fn, count, completion, affinity_group};
-    if (auto failure = completion.failure()) co_await fail(*failure);
-}
-
 template<class R>
 concept indexed = std::ranges::random_access_range<R> && std::ranges::sized_range<R>;
 
+// Check whether the stage immediately consuming `read_stage`'s output can accept
+// a borrowed `std::span<const std::byte>` without requiring an owning `byte_buffer`.
+template<class Tuple, std::size_t NextIdx, std::size_t EndIdx>
+consteval bool can_borrow_read_span() {
+    if constexpr (NextIdx >= EndIdx) {
+        return false; // Terminal directly collects or reduces `byte_buffer`.
+    } else {
+        using NextStage = std::tuple_element_t<NextIdx, Tuple>;
+        if constexpr (std::same_as<NextStage, skip_errors_stage> ||
+                      std::same_as<NextStage, timeout_stage>) {
+            return can_borrow_read_span<Tuple, NextIdx + 1, EndIdx>();
+        } else if constexpr (std::derived_from<NextStage, map_tag> ||
+                             std::derived_from<NextStage, filter_tag>) {
+            using Fn = decltype(NextStage::fn);
+            return std::invocable<const Fn&, std::span<const std::byte>>;
+        } else {
+            return false;
+        }
+    }
+}
+
 } // namespace detail
+
+inline constexpr detail::square_fn square{};
+template<class T>
+constexpr auto greater_than(T value) noexcept { return detail::greater_than_fn<T>{value}; }
 
 // A lazy expression owning its stages and owning or borrowing the source view.
 // Dotted methods and adaptor objects construct the same specialization.
@@ -175,6 +169,7 @@ class pipe_chain {
     static constexpr std::size_t reads = (std::size_t{0} + ... +
                                          std::size_t(std::same_as<Stages, detail::read_stage>));
     static constexpr bool has_async_map = (detail::is_async_map<Stages> || ...);
+    static constexpr bool has_filter = (detail::is_filter_stage<Stages> || ...);
     static constexpr std::size_t isolated_stages = (std::size_t{0} + ... +
                                                     std::size_t(detail::is_isolated<Stages>));
     static constexpr bool suspends = (Stages::is_suspending || ...);
@@ -241,7 +236,7 @@ class pipe_chain {
     auto total(Acc initial, const Modify& modify) {
         if constexpr (suspends) {
             const auto count = size();
-            const auto active = std::min(count, detail::default_window);
+            const auto active = std::min(count, detail::default_io_window());
             auto terms = std::make_unique<Acc[]>(active);
             auto failure = async_scan(0, count, active,
                 [&](std::size_t lane, std::size_t, auto&& value) {
@@ -251,17 +246,40 @@ class pipe_chain {
             return async_result(std::move(initial), failure);
         } else if constexpr (detail::indexed<R>) {
             const auto count = size();
-            const auto grain = detail::grain_size();
-            auto* pool = detail::pool_for(count, grain);
-            const auto work = [&](auto first, auto last) {
-                Acc part{};
-                scan_indexed(first, last, [&](auto&& value) {
-                    std::invoke(modify, part, std::forward<decltype(value)>(value));
+            const auto grain = detail::default_grain_size();
+            if (count == 0) return initial;
+            if (count <= grain || detail::executor::worker_count() <= 1) {
+                scan_indexed(0, count, [&](auto&& value) {
+                    std::invoke(modify, initial, std::forward<decltype(value)>(value));
                 });
-                return part;
-            };
-            if constexpr (std::is_arithmetic_v<Acc>) return detail::sum_ranges<Acc>(pool, count, grain, work);
-            else return detail::sum_contiguous<Acc>(pool, count, grain, work);
+                return initial;
+            }
+            const auto max_slots = detail::executor::worker_count();
+            if constexpr (std::is_arithmetic_v<Acc>) {
+                std::vector<Acc> partials(max_slots, Acc{});
+                detail::parallel_for_chunks(count, grain, [&](unsigned slot, std::size_t first, std::size_t last) {
+                    Acc local{};
+                    scan_indexed(first, last, [&](auto&& value) {
+                        std::invoke(modify, local, std::forward<decltype(value)>(value));
+                    });
+                    partials[slot] += local;
+                });
+                for (auto& p : partials) initial += p;
+                return initial;
+            } else {
+                // Non-arithmetic `+` (such as std::string concatenation) preserves
+                // deterministic index order across static contiguous partitions.
+                std::vector<Acc> partials(max_slots);
+                detail::parallel_static_chunks(count, grain, [&](unsigned slot, std::size_t first, std::size_t last) {
+                    Acc local{};
+                    scan_indexed(first, last, [&](auto&& value) {
+                        std::invoke(modify, local, std::forward<decltype(value)>(value));
+                    });
+                    partials[slot] = std::move(local);
+                });
+                for (auto& p : partials) initial = std::move(initial) + std::move(p);
+                return initial;
+            }
         } else {
             scan([&](auto&& value) {
                 std::invoke(modify, initial, std::forward<decltype(value)>(value));
@@ -271,15 +289,15 @@ class pipe_chain {
     }
 
     detail::clock::duration budget() const noexcept {
-        auto budget = detail::clock::duration::max();
+        auto wait = detail::clock::duration::max();
         std::apply([&](const auto&... stage) {
             ([&] {
                 if constexpr (std::same_as<std::remove_cvref_t<decltype(stage)>, detail::timeout_stage>) {
-                    budget = std::min(budget, stage.budget);
+                    wait = std::min(wait, stage.budget);
                 }
             }(), ...);
         }, stages_);
-        return budget;
+        return wait;
     }
 
     std::size_t size() {
@@ -329,16 +347,27 @@ class pipe_chain {
     std::optional<error> async_scan(std::size_t first, std::size_t count, std::size_t active,
                                     const Emit& emit) {
         if (!active) return std::nullopt;
-        struct failure {
+        struct failure_record {
             std::size_t index;
             error value;
         };
         std::atomic<std::size_t> next{0};
+        std::atomic<bool> has_error{false};
         std::mutex failure_mutex;
-        std::optional<failure> earliest;
+        std::optional<failure_record> earliest;
         auto start = std::ranges::begin(range_);
         const auto wait = budget();
+
         auto lane = [&](std::size_t lane_index) -> flow<> {
+            constexpr bool borrow_scratch = !has_async_map && (reads == 1) &&
+                detail::can_borrow_read_span<std::tuple<Stages...>, read_index + 1, end>();
+            std::unique_ptr<std::byte[]> scratch;
+            std::size_t scratch_cap = 0;
+            if constexpr (borrow_scratch) {
+                scratch_cap = std::get<read_index>(stages_).bytes;
+                scratch = std::make_unique_for_overwrite<std::byte[]>(scratch_cap);
+            }
+
             for (;;) {
                 const auto offset = next.fetch_add(1, std::memory_order_relaxed);
                 if (offset >= count) break;
@@ -357,6 +386,19 @@ class pipe_chain {
                         auto outcome = co_await attempt(async_apply<0>(
                             detail::hold_item(start[position]), forward, i, wait));
                         if (!outcome) failure_for_item = outcome.error();
+                    } else if constexpr (borrow_scratch) {
+                        std::optional<native_handle> fd;
+                        apply<0, read_index>(start[position],
+                            [&](auto&& value) { fd.emplace(static_cast<native_handle>(value)); }, i);
+                        if (!fd) continue;
+                        auto outcome = co_await attempt(
+                            io::read(*fd, std::span<std::byte>(scratch.get(), scratch_cap)).timeout(wait));
+                        if (outcome) {
+                            apply<read_index + 1, end>(
+                                std::span<const std::byte>(scratch.get(), outcome.value()), forward, i);
+                        } else {
+                            failure_for_item = outcome.error();
+                        }
                     } else {
                         std::optional<native_handle> fd;
                         apply<0, read_index>(start[position],
@@ -380,14 +422,17 @@ class pipe_chain {
                 if constexpr (!ignores_errors) {
                     if (failure_for_item) {
                         std::lock_guard lock(failure_mutex);
-                        if (!earliest || i < earliest->index) earliest = failure{i, *failure_for_item};
+                        if (!earliest || i < earliest->index) {
+                            earliest = failure_record{i, *failure_for_item};
+                            has_error.store(true, std::memory_order_release);
+                        }
                     }
                 }
             }
         };
         auto outcome = run(detail::lanes(lane, active));
         if (!outcome) return outcome.error();
-        if (earliest) return earliest->value;
+        if (has_error.load(std::memory_order_acquire) && earliest) return earliest->value;
         return std::nullopt;
     }
 
@@ -400,33 +445,42 @@ class pipe_chain {
         }
     }
 
-    template<std::size_t I, class D, class V, class Mask>
-    HWY_ATTR auto vector_apply(D d, V value, Mask live) const {
-        if constexpr (I == end) {
-            return detail::hn::IfThenElseZero(live, value);
-        } else {
-            const auto& stage = std::get<I>(stages_);
-            using S = std::remove_cvref_t<decltype(stage)>;
-            if constexpr (std::derived_from<S, detail::map_tag>) {
-                return vector_apply<I + 1>(d, stage.fn.vector(d, value), live);
+    element vector_chunk_sum(const element* data, std::size_t n) const noexcept {
+        if constexpr (sizeof...(Stages) == 0) {
+            if constexpr (std::same_as<element, float>) return detail::simd_sum_f32(data, n);
+            else return detail::simd_sum_f64(data, n);
+        } else if constexpr (sizeof...(Stages) == 1) {
+            using S0 = std::tuple_element_t<0, std::tuple<Stages...>>;
+            if constexpr (std::derived_from<S0, detail::map_tag>) {
+                if constexpr (std::same_as<element, float>) return detail::simd_square_sum_f32(data, n);
+                else return detail::simd_square_sum_f64(data, n);
             } else {
-                return vector_apply<I + 1>(d, value, detail::hn::And(live, stage.fn.vector(d, value)));
+                const auto lim = std::get<0>(stages_).fn.limit;
+                if constexpr (std::same_as<element, float>) return detail::simd_gt_sum_f32(data, n, lim);
+                else return detail::simd_gt_sum_f64(data, n, lim);
+            }
+        } else if constexpr (sizeof...(Stages) == 2) {
+            using S0 = std::tuple_element_t<0, std::tuple<Stages...>>;
+            using S1 = std::tuple_element_t<1, std::tuple<Stages...>>;
+            if constexpr (std::derived_from<S0, detail::map_tag> &&
+                          std::derived_from<S1, detail::filter_tag>) {
+                const auto lim = std::get<1>(stages_).fn.limit;
+                if constexpr (std::same_as<element, float>) return detail::simd_square_gt_sum_f32(data, n, lim);
+                else return detail::simd_square_gt_sum_f64(data, n, lim);
             }
         }
-    }
-
-    HWY_ATTR element vector_sum(const element* data, std::size_t n) const {
-        return detail::simd_loop<element>(n,
-            [this, data](auto d, auto sum, std::size_t i) HWY_ATTR {
-                const auto value = detail::hn::LoadU(d, data + i);
-                const auto zero = detail::hn::Zero(d);
-                return detail::hn::Add(sum, vector_apply<0>(d, value, detail::hn::Eq(zero, zero)));
-            },
-            [this, data](std::size_t i) {
-                element value{};
-                apply<0, end>(data[i], [&](element x) { value = x; }, i);
-                return value;
-            });
+        // Fallback fused loop with 4-way unrolling for arbitrary stage permutations
+        element acc0{}, acc1{}, acc2{}, acc3{};
+        std::size_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            apply<0, end>(data[i],     [&](element x) { acc0 += x; }, i);
+            apply<0, end>(data[i + 1], [&](element x) { acc1 += x; }, i + 1);
+            apply<0, end>(data[i + 2], [&](element x) { acc2 += x; }, i + 2);
+            apply<0, end>(data[i + 3], [&](element x) { acc3 += x; }, i + 3);
+        }
+        element res = (acc0 + acc1) + (acc2 + acc3);
+        for (; i < n; ++i) apply<0, end>(data[i], [&](element x) { res += x; }, i);
+        return res;
     }
 
     template<std::size_t I, class View>
@@ -456,7 +510,7 @@ public:
 
     template<class Fn> auto map(Fn fn) && {
         using value = std::invoke_result_t<const Fn&, output>;
-        if constexpr (detail::is_flow<std::remove_cvref_t<value>>::value) {
+        if constexpr (detail::unipar_async_op<value>) {
             return std::move(*this).append(detail::async_map_stage<Fn>{std::move(fn)});
         } else {
             return std::move(*this).append(detail::map_stage<Fn>{{}, std::move(fn)});
@@ -493,14 +547,20 @@ public:
                       (std::same_as<element, float> || std::same_as<element, double>) &&
                       std::same_as<element, std::remove_cvref_t<input_type>> &&
                       (detail::vector_stage<Stages, element> && ...)) {
-            auto* data = std::ranges::data(range_);
+            const auto* data = std::ranges::data(range_);
             const auto count = size();
-            const auto grain = detail::grain_size();
-            return detail::sum_contiguous<element>(detail::pool_for(count, grain), count, grain,
-                [this, data](auto first, auto last) {
-                    if (first == last) return element{};
-                    return vector_sum(data + first, last - first);
-                });
+            if (count == 0) return element{};
+            const auto grain = detail::default_grain_size();
+            if (count <= grain || detail::executor::worker_count() <= 1) {
+                return vector_chunk_sum(data, count);
+            }
+            std::vector<element> partials(detail::executor::worker_count(), element{});
+            detail::parallel_for_chunks(count, grain, [&](unsigned slot, std::size_t first, std::size_t last) {
+                partials[slot] += vector_chunk_sum(data + first, last - first);
+            });
+            element out{};
+            for (auto p : partials) out += p;
+            return out;
         } else {
             return total(element{}, [](auto& part, auto&& value) {
                 part += std::forward<decltype(value)>(value);
@@ -512,9 +572,6 @@ public:
         return total(std::size_t{}, [](auto& part, auto&&) { ++part; });
     }
 
-    // An ordered async terminal retains each projection beyond its stage.
-    // A projection must own its data or borrow storage that outlives consumption.
-    // A collected element's borrowed storage must also outlive that element.
     template<class Acc, class Fn>
     [[nodiscard]] auto reduce(Acc initial, Fn fn) {
         auto fold = [&](auto&& value) {
@@ -522,10 +579,10 @@ public:
         };
         if constexpr (suspends) {
             static_assert(!reads || !(std::is_reference_v<output> || std::is_pointer_v<element> ||
-                                       std::ranges::view<element>),
+                                      std::ranges::view<element>),
                           "ordered async terminals require owning packet projections");
             const auto n = size();
-            const auto width = std::min(n, detail::default_window);
+            const auto width = std::min(n, detail::default_io_window());
             auto entries = std::make_unique<std::optional<element>[]>(width);
             for (std::size_t first = 0; first < n; first += width) {
                 const auto count = std::min(width, n - first);
@@ -567,6 +624,24 @@ public:
                 },
                 [&](std::size_t i, element value) { output[i] = std::move(value); });
             return output;
+        } else if constexpr (detail::indexed<R> && !has_filter && isolated_stages == 0 &&
+                             std::is_default_constructible_v<element>) {
+            const auto n = size();
+            const auto grain = detail::default_grain_size();
+            if (n <= grain || detail::executor::worker_count() <= 1) {
+                output.reserve(n);
+                scan_indexed(0, n, [&](auto&& value) { output.emplace_back(std::forward<decltype(value)>(value)); });
+                return output;
+            }
+            output.resize(n);
+            auto start = std::ranges::begin(range_);
+            detail::parallel_for_chunks(n, grain, [&](unsigned, std::size_t first, std::size_t last) {
+                for (auto i = first; i < last; ++i) {
+                    apply<0, end>(start[static_cast<std::ranges::range_difference_t<R>>(i)],
+                                  [&](auto&& v) { output[i] = std::forward<decltype(v)>(v); }, i);
+                }
+            });
+            return output;
         } else {
             if constexpr (std::ranges::sized_range<R>) output.reserve(std::ranges::size(range_));
             scan([&](auto&& value) { output.emplace_back(std::forward<decltype(value)>(value)); });
@@ -578,7 +653,7 @@ public:
     auto for_each(Fn fn) {
         if constexpr (suspends) {
             const auto n = size();
-            auto failure = async_scan(0, n, std::min(n, detail::default_window),
+            auto failure = async_scan(0, n, std::min(n, detail::default_io_window()),
                 [&](std::size_t, std::size_t, auto&& value) {
                     std::invoke(fn, std::forward<decltype(value)>(value));
                 });
@@ -588,9 +663,14 @@ public:
             }
         } else if constexpr (detail::indexed<R>) {
             const auto n = size();
-            const auto grain = detail::grain_size();
-            detail::for_ranges(detail::pool_for(n, grain), 0, n, grain,
-                [&](auto first, auto last) { scan_indexed(first, last, std::as_const(fn)); }, true);
+            // Unlike trivial float arithmetic, `for_each` shard bodies carry
+            // arbitrary user work; split down to fine steals (`1` shard) once
+            // `n > 1` and workers > 1, while honoring explicit `min_grain` if smaller.
+            const auto grain = std::min<std::size_t>(detail::default_grain_size(),
+                                                     std::max<std::size_t>(1, n / (detail::executor::worker_count() * 4u)));
+            detail::parallel_for_chunks(n, grain, [&](unsigned, std::size_t first, std::size_t last) {
+                scan_indexed(first, last, std::as_const(fn));
+            });
         } else {
             scan(fn);
         }
@@ -687,11 +767,24 @@ template<class T> requires (std::same_as<T, float> || std::same_as<T, double>)
 [[nodiscard]] T dot(std::span<const T> first, std::span<const T> second) {
     if (first.size() != second.size()) std::terminate();
     const auto n = first.size();
-    const auto grain = detail::grain_size();
-    return detail::sum_contiguous<T>(detail::pool_for(n, grain), n, grain, [&](auto low, auto high) {
+    if (n == 0) return T{};
+    const auto grain = detail::default_grain_size();
+    auto eval = [&](std::size_t low, std::size_t high) noexcept -> T {
         if (low == high) return T{};
-        return detail::simd_sum<T, true>(first.data() + low, second.data() + low, high - low);
+        if constexpr (std::same_as<T, float>) {
+            return detail::simd_dot_f32(first.data() + low, second.data() + low, high - low);
+        } else {
+            return detail::simd_dot_f64(first.data() + low, second.data() + low, high - low);
+        }
+    };
+    if (n <= grain || detail::executor::worker_count() <= 1) return eval(0, n);
+    std::vector<T> partials(detail::executor::worker_count(), T{});
+    detail::parallel_for_chunks(n, grain, [&](unsigned slot, std::size_t low, std::size_t high) {
+        partials[slot] += eval(low, high);
     });
+    T out{};
+    for (auto p : partials) out += p;
+    return out;
 }
 
-} // namespace silk
+} // namespace unipar
