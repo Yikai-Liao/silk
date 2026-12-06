@@ -1,6 +1,0 @@
-+ docker exec silk-optimization-gates bash -e -x -c $'g++-12 -std=c++20 -fno-exceptions -O2 -march=native -Wall -Wextra -Werror -pthread -Iinclude tests/test_all.cpp -o build/gates/no-exceptions\n    timeout -k 2s 30s ./build/gates/no-exceptions 1\n    timeout -k 2s 30s ./build/gates/no-exceptions 8'
-+ g++-12 -std=c++20 -fno-exceptions -O2 -march=native -Wall -Wextra -Werror -pthread -Iinclude tests/test_all.cpp -o build/gates/no-exceptions
-+ timeout -k 2s 30s ./build/gates/no-exceptions 1
-PASS test_all backend=io_uring workers=1 hwy=AVX3
-+ timeout -k 2s 30s ./build/gates/no-exceptions 8
-PASS test_all backend=io_uring workers=8 hwy=AVX3

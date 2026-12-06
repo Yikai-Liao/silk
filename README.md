@@ -1,77 +1,119 @@
-# unipar
+<h1 align="center">Unipar</h1>
 
-MIT 许可的 C++20 统一并行计算与平台无关无栈异步 I/O 引擎，采用 **M+N 编译态深模块内核（`libunipar.a`）+ 零系统头/零 Highway 污染超薄公共头文件（`include/unipar/unipar.hpp`）** 架构，同时提供一键合并的单头文件 `unipar.hpp` 分发形式。
+<p align="center">
+  <strong>Unified C++20 data parallelism, stackless async I/O, and crash-isolated execution.</strong><br>
+  An M+N compiled deep core with zero-OS, zero-Highway public headers, work-stealing shard affinity, and platform-agnostic speculative async I/O.
+</p>
 
-- **单一平台无关内核，零 `io_uring` 锁死**：仅硬件并行依赖标准系统线程（`std::thread`），协程异步流式 I/O 基于统一非阻塞状态机、三阶代差推测式用户态完成流水线与轻量级分片就绪/完成原语（macOS/BSD `kqueue`、Linux `epoll`、Windows `IOCP`、POSIX `poll`），在跨平台保持一致的 SOTA 吞吐与尾延迟。
-- **点号优先（Dot-First）与管道（`|`）等价互操作**：数据并行（SIMD 归约、内积、重尾分片窃取）、无栈协程流协议（`flow<T>`、零子帧分配 `io::op<T>`、协作计算卸载 `co::compute`）与崩溃隔离共享内存进程池（`shm_buffer` + `isolated<&kernel>()`）共享同一调度与错误代数。
+<p align="center">
+  <a href="https://github.com/Yikai-Liao/unipar/actions/workflows/ci.yml"><img src="https://github.com/Yikai-Liao/unipar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Yikai-Liao/unipar/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/C%2B%2B-20-00599C.svg" alt="C++20">
+</p>
+
+## Why Unipar
+
+High-performance services routinely split data-parallel compute (OpenMP, TBB, Rayon), async network I/O (`asio`, `io_uring`, Tokio), and fault-isolated native workers across separate thread pools, competing queues, and OS-specific headers. Unipar unifies all three under a single **M+N** architecture: expressive C++20 dot-first and pipe (`|`) combinators in thin public headers (`cpp/include/unipar/`) backed by one compiled, platform-agnostic execution kernel (`libunipar.a`).
+
+- **Zero-OS, zero-Highway public headers.** `<unipar/unipar.hpp>` includes zero OS multiplexer headers (`<sys/event.h>`, `<sys/epoll.h>`, `<windows.h>`, `<liburing.h>`) and zero `<hwy/highway.h>` headers, keeping downstream builds fast and clean (including [`v16`](https://github.com/Yikai-Liao/v16) embedding via `add_subdirectory`).
+- **Platform-agnostic async I/O without `io_uring` lock-in.** Zero-child-frame `unipar::io::op<T>` awaitables, a three-stage speculative user-space completion pipeline (`fresh -> aged -> cold -> kernel`), an intrusive 4-ary timer heap, and sharded OS pollers (`kqueue` on macOS/BSD, `epoll` on Linux, `IOCP` on Windows, POSIX `poll` fallback) deliver consistent throughput across platforms.
+- **Work-stealing + co-located shard affinity.** An `acquire`/`release` SPMC work-stealing ring (`spmc_queue`), zero-atomic TLS affinity queues (`aff_ring`), atomic co-location groups (`co::lanes(..., G)`), register-resident `co::compute`, and elastic `pin_guard` reentrancy run CPU and I/O workloads without cross-pool hops or deadlocks.
+- **Privately compiled Highway SIMD reductions.** Multi-accumulator Google Highway kernels in `cpp/src/simd.cpp` accelerate `dot`, `sum`, `square`, and predicated reductions while preserving deterministic left-fold ordering for arbitrary `reduce(init, fn)`.
+- **Crash-isolated shared-memory process pools.** `shm_buffer<T>` + `isolated<&kernel>()` execute untrusted or fault-prone kernels in single-roundtrip worker processes, turning `SIGSEGV` crashes into `fault_kind::worker_crashed` with automatic worker respawn.
+
+## Quick start
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    unipar
+    GIT_REPOSITORY https://github.com/Yikai-Liao/unipar.git
+    GIT_TAG        main
+)
+FetchContent_MakeAvailable(unipar)
+
+target_link_libraries(my_app PRIVATE unipar::unipar)
+```
 
 ```cpp
 #include <unipar/unipar.hpp>
 
-auto dot = unipar::par(values).map([](float x) { return x * x; }).sum();
-auto pipe = values | unipar::par | unipar::map([](float x) { return x * x; }) | unipar::sum();
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <span>
+#include <vector>
 
-auto received = unipar::par(sockets).read(4096)
-    .timeout(std::chrono::milliseconds(50))
-    .map([](std::span<const std::byte> packet) { return packet.size(); })
-    .sum();
-```
-
-`received` 的类型是 `unipar::result<std::size_t>`。显式添加 `.ignore_errors()` 后，终端忽略读取失败并返回值。链借用左值范围，持有右值范围。浮点 `sum()` 与 `dot()` 启用私有编译的 Google Highway 多累加器 SIMD 内核；通用 `reduce(init, fn)` 按输入顺序左折叠。
-
-```cpp
-unipar::flow<> read_message(unipar::native_handle fd) {
+unipar::flow<> read_header(unipar::native_handle fd) {
     std::array<std::byte, 128> header{};
-    auto n = co_await unipar::io::read_exact(fd, header);
-    consume(std::span(header).first(n));
+    const auto n = co_await unipar::io::read_exact(fd, header);
+    (void)std::span(header).first(n);
+}
+
+int main() {
+    std::vector<double> a(1u << 16, 1.5);
+    std::vector<double> b(1u << 16, 2.0);
+
+    // Dot-first and pipe syntax compile to the exact same expression tree
+    const double sq_dot  = unipar::par(a).map(unipar::square).sum();
+    const double sq_pipe = a | unipar::par | unipar::map(unipar::square) | unipar::sum();
+    const double inner   = unipar::dot<double>(a, b);
+    (void)sq_dot;
+    (void)sq_pipe;
+    (void)inner;
 }
 ```
 
-`unipar::run` 等待完整协议（含取消传播与协程帧回收）并返回 `result`。普通 `co_await` 自动沿调用链零分配传播 `unipar::error`，`unipar::attempt` 将错误捕获为局部 `result`。`io::socket_ref{fd}` 启用直通非阻塞 socket 快速路径，`io::read_then_write` / `io::write_then_read` 与 `co::read_then_write` / `co::write_then_read` 在单次等待描述符内完成双阶段收发。`co::compute(fn)` 在无排队压力时直接内联执行，在存在并发 I/O 或到期定时器时自动卸载至可窃取 SPMC 队列并在完成后按原点亲和恢复。
+| API | Use |
+|---|---|
+| `unipar::par(range)` / `range \| unipar::par` | Dot-first or pipe data-parallel and async-stream combinator chains (`map`, `filter`, `read`, `timeout`, `ignore_errors`, `sum`, `reduce`, `collect`, `for_each`, `count`) |
+| `unipar::dot<T>(a, b)` / `unipar::square` / `unipar::greater_than(v)` | Explicitly vectorized Google Highway SIMD reduction primitives |
+| `unipar::flow<T>` / `unipar::run(flow)` / `unipar::attempt(flow)` | Stackless coroutines with slab-backed frames, zero-allocation error propagation, and local error capture |
+| `unipar::io::{read, read_exact, write, write_all, read_then_write, write_then_read, sleep_for}` | Zero-child-frame non-blocking stream I/O and timer awaitables (`socket_ref` fast path) |
+| `unipar::co::{lanes, all, compute, sleep_for}` | Co-located coroutine lane groups, structured concurrency join, and cooperative compute offload |
+| `unipar::shm_buffer<T>` / `unipar::isolated<&kernel>()` | Zero-copy shared memory and crash-isolated worker process batches (`UNIPAR_ISOLATED_KERNEL`) |
 
-通过 `UNIPAR_ISOLATED_KERNEL(kernel)` 注册崩溃隔离开销分摊内核，在 `main` 入口调用 `if (auto code = unipar::worker_main(argc, argv)) return *code;`，随后即可通过 `unipar::par(shards).isolated<&kernel>().collect()` 在零拷贝共享内存（`unipar::shm_buffer<T>` / `unipar::shm_span<const T>`）上执行单轮次批量隔离计算，子进程崩溃（如 `SIGSEGV`）自动隔离为 `fault_kind::worker_crashed` 并拉起替补进程。
+See [getting started](docs/guide/getting-started.md) for CMake options (`UNIPAR_TESTS`, `UNIPAR_NATIVE_ARCH`, `HIGHWAY_INCLUDE_DIR`), single-header amalgamation (`tools/amalgamate.py`), and crash-isolated worker registration.
 
-## Apple M4 同机交错实测（8 线程，macOS `arm64`，`kqueue` 后端，零 `io_uring`）
+## Performance
 
-编译环境：AppleClang 21 (`-std=c++2b -O3 -mcpu=native`)、Rust `1.100.1` (`RUSTFLAGS="-C target-cpu=native"`, `rayon 1.12.0`, `tokio 1.54.1`)、Go `1.27.1 darwin/arm64`、GCC `16.2.0` (`-O3 -mcpu=native -fopenmp`)。所有框架在同一二进制参数契约与交错采样（Interleaved Blocks，9 次正式采样取 Median / P95）下严格核对 64 位结果校验和；`std-coro` 基线见 `benchmarks/cpp/std_coro.hpp`（纯 C++20 `<coroutine>` 对称转移 + `std::jthread` + `std::latch` + 分片 `kqueue`）。
+Pull requests run paired AB/BA commit benchmarks and shuffled multi-block peer comparisons against a portable C++20 `std::thread` pool + `poll()` reference (`std-pool`) and a single-threaded baseline (`serial`) across 6 orthogonal workloads — reporting physical bandwidth (`GB/s` on 32 MiB Highway dot product), physical per-item latency (`ns/item` on 64K parallel transform, 128K skewed group-by, and 8K 2-level coroutine dispatch), and composite call latency on heavy-tail work-stealing and 32-connection async socket ping-pong. Every case verifies exact seed-dependent 64-bit digests outside the clock. See the [benchmark protocol](docs/development/benchmarking.md) for commands and oracle rules.
 
-### 并行计算与数据归约（`unipar` vs C++20 `std-coro` vs `Rayon` vs `OpenMP` vs `Go`）
+[![Main performance trend](https://raw.githubusercontent.com/Yikai-Liao/unipar/benchmark-data/preview.svg)](docs/development/benchmarking.md)
 
-| 负载场景 | `unipar` v4.0 | C++20 `std-coro` | Rust `Rayon` 1.12 | GCC-16 `OpenMP` (guided) | `Go` 1.27.1 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **W1** `512 float` 平方归约 (`ns/op` ↓) | **`17.61` (`37.41` P95)** | `24,801.81` | `288.62` | `577.55` (`567.06` static) | `487.34` |
-| **W2** `16M float` 向量内积 (`ms` ↓ / `GB/s` ↑) | **`1.58 ms` (`84.9 / 99.8 GB/s`)** | `1.53 ms` (`87.5 GB/s`) | `1.74 ms` (`77.2 GB/s`) | `1.72 ms` (`77.9 GB/s`) | `2.65 ms` (`50.7 GB/s`) |
-| **W3** `4096` 重尾不均任务 (`ms` ↓) | **`6.09` (`7.43` P95)** | `6.28` (`7.72` P95) | `7.44` (`10.73` P95) | `6.33` (`7.55` P95) | `5.86` (`8.92` P95) |
-| **W8** `1M` 倾斜聚合 + Top-32 (`M rows/s` ↑) | **`510.0M` (`587.6M` P95)** | `478.3M` (`549.5M` P95) | `431.5M` (`539.2M` P95) | `478.6M` (`497.2M` P95) | `420.3M` (`467.6M` P95) |
+## When to use something else
 
-### 协程调度、异步流式 I/O 与混合负载（`unipar` vs C++20 `std-coro` vs `Tokio` vs `Tokio+Rayon` vs `Go`）
+- **OS-level privilege sandboxing:** `isolated<&kernel>()` isolates memory faults and crashes across child processes in the same user credential domain; it is not a `seccomp` / pledge / capability security sandbox.
+- **Async disk file I/O with preemptible timeouts:** POSIX readiness multiplexers (`kqueue` / `epoll` / `poll`) target non-blocking sockets and pipes; regular-file fallback reads are synchronous and cannot be preempted mid-syscall.
+- **Dynamic runtime thread-pool resizing:** `unipar::configure(...)` fixes the pool's worker count once per process before first dispatch; if you need multiple independent pools with changing thread counts in one process, use a standalone executor.
 
-| 负载场景 | `unipar` v4.0 (`kqueue`) | C++20 `std-coro` (`kqueue`) | Rust `Tokio` 1.54 | `Tokio + Rayon` 双池 | `Go` 1.27.1 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **W0** `50k` 三层协程派发与重调度 (`ns/task` ↓) | **`178.77` (`5.59M/s`)** | `717.37` (`1.39M/s`) | `430.96` (`2.32M/s`) | N/A | `600.25` (`1.67M/s`) |
-| **W4** `512` 连接 `200k` Ping-Pong (`ops/s` ↑ / P50 ↓) | **`392.5k` (`465.8k` P95) / `591.8 µs`** | `173.7k` / `1,796.7 µs` | `353.7k` (`389.2k` P95) / `1,319.3 µs` | N/A | `303.4k` / `1,672.5 µs` |
-| **W5** `256` 流 I/O+40µs CPU + `8` 探针 (`req/s` ↑ / P99 ↓) | **`86.2k` (`105.6k` P95) / `4,104 µs`** | `87.5k` / `17,008 µs` | `107.5k` / `6,276 µs` | `80.3k` / `245 µs` | `102.8k` / `13,929 µs` |
-| **W7** `50k` 并发 1h 协程定时器内存 (`B/task` ↓) | **`138.61 B`** | `150.73 B` | `258.87 B` | N/A | `2,785.28 B` |
-| **W9** `64` 流分片 TCP RPC + 心跳 (`req/s` ↑ / P99 ↓) | **`128.8k` (`136.6k` P95) / `15.38 ms`** | `133.8k` / `23.55 ms` | `135.8k` / `22.56 ms` | `129.3k` / `15.13 ms` | `134.0k` / `21.77 ms` |
+## Status by language
 
-## 构建与测试
+Each language package is versioned and released independently ([`RELEASING.md`](RELEASING.md)).
 
-```bash
-cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build build/cmake -j
-ctest --test-dir build/cmake --output-on-failure
-```
+| Capability | C++20 (`cpp/`) | Rust (`rust/unipar/`) |
+|---|---|---|
+| Work-stealing + shard-affinity scheduler | Implemented | Planned |
+| Zero-child-frame speculative async I/O & timers | Implemented | Planned |
+| Privately compiled SIMD reductions | Implemented | Planned |
+| Crash-isolated shared-memory process pool | Implemented | Planned |
 
-单头文件更新与门禁验证：
+See the [roadmap](ROADMAP.md) for the planned native Rust crate design and acceptance criteria.
 
-```bash
-python3 scripts/amalgamate.py   # 生成根目录单头文件 unipar.hpp
-scripts/gates.sh 1 2 3 4 5 6    # 运行跨编译器 / Sanitizer / 交叉编译门禁
-```
+## Learn more
 
-## 文档索引
+| Topic | Document |
+|---|---|
+| Getting started, CMake options, and API guide | [`docs/guide/getting-started.md`](docs/guide/getting-started.md) |
+| Work-stealing progress, cancellation, error unwinding, and async I/O contracts | [`conformance/semantics.md`](conformance/semantics.md) |
+| M+N architecture, scheduler queues, speculative I/O pipeline, slab, and Highway SIMD | [`docs/design/engine.md`](docs/design/engine.md) |
+| Benchmarks, physical units, `std-pool` peer anchor, and Core SLOC | [`docs/development/benchmarking.md`](docs/development/benchmarking.md) |
+| All documentation and single-owner index | [`docs/README.md`](docs/README.md) |
 
-- [架构设计详解 (`ARCHITECTURE.md`)](ARCHITECTURE.md)
-- [实现边界与接口审计](docs/api-audit.md)
-- [门禁记录](docs/validation.md)
-- [Linux 十种负载对照报告](docs/performance.md)
+## Contributing
+
+Bug reports, measurements on other CPUs and operating systems, and PRs are welcome, including AI-assisted contributions reviewed and owned by a human contributor. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first. Commits use Conventional Commits and are signed off under the [Developer Certificate of Origin](https://developercertificate.org/) (`git commit -s`).
+
+## License
+
+Unipar is licensed under the [MIT License](LICENSE).

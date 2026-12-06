@@ -1,3 +1,0 @@
-PASS: 53 framework/workload pairs, 1325 rows match guarded stdout.
-PASS: 1060 formal samples and 265 warmups.
-PASS: All summary medians, nearest-rank P95s, check and observation ranges, and credit metrics match.

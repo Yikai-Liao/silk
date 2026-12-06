@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[license]
+spdx = "MIT"
+include = [
+  "cpp/include/**/*.hpp",
+  "cpp/src/*.hpp",
+  "cpp/src/*.cpp",
+  "cpp/tests/*.cpp",
+  "cpp/CMakeLists.txt",
+  "bench/cpp/*.cpp",
+  "bench/catalog.toml",
+  "bench/plans/*.toml",
+  "tools/*.py",
+  ".github/workflows/*.yml",
+  "CMakeLists.txt",
+  "policy.toml",
+]
+exclude = ["bench/cpp/benchkit.hpp"]
+
+[symlinks]
+"CLAUDE.md" = "AGENTS.md"
+"cpp/CLAUDE.md" = "AGENTS.md"
+
+[pins]
+bun_package_manager = true
+
+[code]
+core = ["cpp/include/unipar/**/*.hpp", "cpp/src/*.hpp", "cpp/src/*.cpp"]
+
+[code.subsystems]
+frontend = ["cpp/include/unipar/*.hpp", "cpp/include/unipar/detail/core.hpp"]
+scheduler = ["cpp/src/scheduler.cpp", "cpp/src/internal.hpp"]
+poller = ["cpp/src/poller.cpp"]
+slab = ["cpp/src/slab.cpp"]
+simd = ["cpp/src/simd.cpp"]
+process = ["cpp/src/process.cpp"]
+
+[code.languages.cpp]
+core = ["cpp/include/unipar/**/*.hpp", "cpp/src/*.hpp", "cpp/src/*.cpp"]
+
+[code.languages.cpp.subsystems]
+frontend = ["cpp/include/unipar/*.hpp", "cpp/include/unipar/detail/core.hpp"]
+scheduler = ["cpp/src/scheduler.cpp", "cpp/src/internal.hpp"]
+poller = ["cpp/src/poller.cpp"]
+slab = ["cpp/src/slab.cpp"]
+simd = ["cpp/src/simd.cpp"]
+process = ["cpp/src/process.cpp"]
+
+[[boundaries]]
+name = "public-headers-zero-os-simd"
+files = ["cpp/include/**/*.hpp"]
+forbid_imports = [
+  "^hwy/",
+  "^sys/event\\.h$",
+  "^sys/epoll\\.h$",
+  "^windows\\.h$",
+  "^winsock2\\.h$",
+  "^liburing\\.h$",
+]
+reason = "Public headers must stay OS-multiplexer-free and Google-Highway-free so downstream consumers (including v16) compile cleanly without Highway on public include paths."
+
+[[boundaries]]
+name = "simd-containment"
+files = [
+  "cpp/src/internal.hpp",
+  "cpp/src/scheduler.cpp",
+  "cpp/src/poller.cpp",
+  "cpp/src/slab.cpp",
+  "cpp/src/process.cpp",
+]
+forbid_imports = ["^hwy/"]
+reason = "Google Highway SIMD kernels must stay isolated inside cpp/src/simd.cpp."
+
+[[boundaries]]
+name = "portable-build-paths"
+files = [
+  "CMakeLists.txt",
+  "cpp/CMakeLists.txt",
+  "cpp/include/**/*.hpp",
+  "cpp/src/*.hpp",
+  "cpp/src/*.cpp",
+  "cpp/tests/*.cpp",
+  "bench/cpp/*.cpp",
+]
+forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
+reason = "Use CMake config packages, PkgConfig, or FetchContent rather than machine-specific filesystem paths."
+
+[[max_loc]]
+name = "core-abi-concise"
+files = ["cpp/include/unipar/detail/core.hpp"]
+max_lines = 450
+reason = "Keep the M+N runtime ABI header minimal and auditable."
+
+[[max_loc]]
+name = "simd-kernels-concise"
+files = ["cpp/src/simd.cpp"]
+max_lines = 250
+reason = "Keep privately compiled Highway reduction kernels concise and uniform."
+
+[[max_loc]]
+name = "slab-allocator-concise"
+files = ["cpp/src/slab.cpp"]
+max_lines = 300
+reason = "Keep the thread-cached coroutine frame slab allocator concise and auditable."

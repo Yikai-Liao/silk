@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[project]
+id = "unipar"
+title = "Unipar"
+repo = "Yikai-Liao/unipar"
+primary = "unipar"
+language = "cpp"
+library_paths = ["cpp/include", "cpp/src"]
+
+[build]
+type = "cmake"
+worker_relpath = "unipar_bench_worker"
+cmake_target = "unipar_bench_worker"
+cmake_flags = ["-DUNIPAR_TESTS=OFF", "-DUNIPAR_BUILD_BENCHMARKS=ON"]
+
+[[axes]]
+id = "profile"
+label = "Workload Profile"
+
+[[implementations]]
+id = "unipar"
+label = "Unipar (M+N Core)"
+role = "primary"
+language = "cpp"
+
+[[implementations]]
+id = "std-pool"
+label = "C++20 std::thread Pool + poll"
+role = "reference"
+language = "cpp"
+
+[[implementations]]
+id = "serial"
+label = "Serial C++20 Reference"
+role = "peer"
+language = "cpp"
+
+[[operations]]
+id = "simd_dot"
+label = "Parallel Highway Dot Product (32 MiB f64)"
+reference = "std-pool"
+unit = "bytes"
+primary_display = "throughput"
+
+[[operations]]
+id = "parallel_for_fine"
+label = "Fine-Grained Parallel For (64K Hash Transform)"
+reference = "std-pool"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "imbalanced_steal"
+label = "Heavy-Tail Work-Stealing Reduction (2K Tasks)"
+reference = "std-pool"
+unit = "calls"
+primary_display = "latency"
+
+[[operations]]
+id = "skewed_groupby"
+label = "Skewed Two-Stage Group-By Aggregation (128K Rows)"
+reference = "std-pool"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "coro_dispatch"
+label = "Stackless 2-Level Coroutine Dispatch (8K Chains)"
+reference = "std-pool"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "async_pingpong"
+label = "Async Non-Blocking Socket Ping-Pong (32x32)"
+reference = "std-pool"
+unit = "calls"
+primary_display = "latency"

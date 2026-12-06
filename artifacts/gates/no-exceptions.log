@@ -1,3 +1,0 @@
-+ g++-12 -std=c++20 -O2 -fno-exceptions -pthread -DSILK_FORCE_EPOLL=1 -Iinclude tests/test_all.cpp -o build/gates/no-exceptions
-+ timeout -k 2s 30s ./build/gates/no-exceptions 1
-PASS test_all backend=epoll workers=1 hwy=SCALAR

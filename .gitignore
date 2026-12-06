@@ -1,8 +1,10 @@
 /build/
-/benchmarks/rust/target/
+/build-san/
+/target/
+/node_modules/
+/bench/results/
 /core
 /core.*
-/scripts/__pycache__/
-/artifacts/*.tar.gz
-/artifacts/*.tar.gz.sha256
+/__pycache__/
+tools/__pycache__/
 .DS_Store
